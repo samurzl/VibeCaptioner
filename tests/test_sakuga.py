@@ -7,8 +7,10 @@ from pathlib import Path
 import httpx
 import pytest
 
+from vibecaptioner.cli import build_parser
 from vibecaptioner.sakuga import (
     SakugaClient,
+    SakugaCollectorConfig,
     SceneInterval,
     best_valid_ltx_frame_count,
     build_extract_ltx_clip_command,
@@ -22,6 +24,26 @@ from vibecaptioner.sakuga import (
     render_detector_window,
     valid_ltx_frame_counts,
 )
+
+
+def test_sakuga_collector_defaults_transnetv2_device_to_cuda() -> None:
+    config = SakugaCollectorConfig(query="animated", count=1, output_dir=Path("clips"))
+
+    assert config.transnetv2_device == "cuda"
+    assert config.detector_window_seconds == 12.0
+    assert config.detector_max_edge == 480
+
+
+def test_collect_sakuga_cli_defaults_transnetv2_device_to_cuda(tmp_path: Path) -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(
+        ["collect-sakuga", "animated", "--count", "1", "--output-dir", str(tmp_path)]
+    )
+
+    assert args.transnetv2_device == "cuda"
+    assert args.detector_window_seconds == 12.0
+    assert args.detector_max_edge == 480
 
 
 def test_valid_ltx_frame_counts_cap_at_81() -> None:
@@ -54,10 +76,22 @@ def test_combine_scene_intervals_prefers_consensus_intersection() -> None:
     assert combined.interval == SceneInterval(40, 80)
 
 
-def test_combine_scene_intervals_falls_back_to_detector_interval() -> None:
+def test_combine_scene_intervals_preserves_too_short_consensus_boundary() -> None:
     combined = combine_scene_intervals(
         [SceneInterval(0, 100)],
         [SceneInterval(48, 52)],
+        target_frame=50,
+        total_frames=120,
+        min_frames=9,
+    )
+    assert combined.method == "intersection_too_short"
+    assert combined.interval == SceneInterval(48, 52)
+
+
+def test_combine_scene_intervals_can_use_single_detector_when_other_misses_target() -> None:
+    combined = combine_scene_intervals(
+        [SceneInterval(0, 100)],
+        [SceneInterval(108, 120)],
         target_frame=50,
         total_frames=120,
         min_frames=9,
@@ -155,17 +189,19 @@ def test_build_extract_ltx_clip_command_uses_frame_trim() -> None:
     assert command[-1] == "out.mp4"
 
 
-def test_build_detector_window_command_uses_fast_seek_and_low_res_scale() -> None:
+def test_build_detector_window_command_uses_exact_frame_trim_and_low_res_scale() -> None:
     command = build_detector_window_command(
         Path("source.mp4"),
         Path("window.mp4"),
-        start_seconds=12.5,
-        duration_seconds=8.0,
+        start_frame=100,
+        end_frame=301,
         max_edge=320,
     )
-    assert command[command.index("-ss") + 1] == "12.500000"
-    assert command[command.index("-t") + 1] == "8.000000"
-    assert "320" in command[command.index("-vf") + 1]
+    assert "-ss" not in command
+    assert "-t" not in command
+    vf = command[command.index("-vf") + 1]
+    assert "trim=start_frame=100:end_frame=301" in vf
+    assert "320" in vf
     assert command[command.index("-preset") + 1] == "ultrafast"
 
 

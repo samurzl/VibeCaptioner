@@ -1,11 +1,19 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import subprocess
 import sys
 from pathlib import Path
 
 from vibecaptioner.backends import BackendError, make_backend
+from vibecaptioner.dedupe import DedupeConfig, DedupeRunner
+from vibecaptioner.motion_filter import (
+    MotionPreviewConfig,
+    MotionPreviewRunner,
+    MotionPruneConfig,
+    MotionPruneRunner,
+)
 from vibecaptioner.pipeline import CaptionPipeline, PipelineConfig
 from vibecaptioner.sakuga import SakugaClient, SakugaClipCollector, SakugaCollectorConfig
 
@@ -79,13 +87,13 @@ def build_parser() -> argparse.ArgumentParser:
     sakuga.add_argument(
         "--detector-window-seconds",
         type=float,
-        default=8.0,
+        default=12.0,
         help="Seconds of low-res video around each random timestamp to run scene detectors on.",
     )
     sakuga.add_argument(
         "--detector-max-edge",
         type=int,
-        default=320,
+        default=480,
         help="Max edge for the low-res detector window.",
     )
     sakuga.add_argument("--pyscenedetect-threshold", type=float, default=27.0)
@@ -98,15 +106,63 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sakuga.add_argument(
         "--transnetv2-device",
-        default="cpu",
+        default="cuda",
         choices=["auto", "cuda", "cpu", "mps"],
-        help="Default is cpu to avoid slow CUDA initialization on mismatched drivers.",
+        help="Device to run TransNetV2 on. Default is cuda.",
     )
     sakuga.add_argument("--discard-downloads", action="store_true")
     sakuga.add_argument("--quiet", action="store_true")
     sakuga.set_defaults(func=run_collect_sakuga)
 
+    dedupe = subparsers.add_parser(
+        "dedupe-clips",
+        help="Move near-duplicate anime clips out of a collected folder while preserving diversity.",
+    )
+    dedupe.add_argument("clips_dir", type=Path)
+    dedupe.add_argument("--keep-ratio", type=float, default=0.7)
+    dedupe.add_argument("--recursive", action="store_true")
+    dedupe.add_argument("--rejected-dir", type=Path)
+    dedupe.add_argument("--manifest", dest="manifest_path", type=Path)
+    dedupe.add_argument("--cache-dir", type=Path)
+    dedupe.add_argument("--sample-frames", type=int, default=8)
+    dedupe.add_argument("--model-batch-size", type=int, default=32)
+    dedupe.add_argument("--device", choices=["auto", "cpu", "cuda", "mps"], default="auto")
+    dedupe.add_argument("--seed", type=int)
+    dedupe.add_argument("--force-recompute", action="store_true")
+    dedupe.add_argument("--dry-run", action="store_true")
+    dedupe.add_argument("--quiet", action="store_true")
+    dedupe.set_defaults(func=run_dedupe_clips)
+
+    preview_motion = subparsers.add_parser(
+        "preview-motion-filter",
+        help="Copy examples that motion thresholds would reject without pruning source clips.",
+    )
+    preview_motion.add_argument("clips_dir", type=Path)
+    add_motion_filter_args(preview_motion)
+    preview_motion.add_argument("--output-dir", type=Path)
+    preview_motion.add_argument("--examples-per-group", type=int, default=24)
+    preview_motion.set_defaults(func=run_preview_motion_filter)
+
+    prune_motion = subparsers.add_parser(
+        "prune-motion-filter",
+        help="Move clips rejected by explicit motion thresholds into a rejected folder.",
+    )
+    prune_motion.add_argument("clips_dir", type=Path)
+    add_motion_filter_args(prune_motion)
+    prune_motion.add_argument("--rejected-dir", type=Path)
+    prune_motion.set_defaults(func=run_prune_motion_filter)
+
     return parser
+
+
+def add_motion_filter_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--low-threshold", type=float)
+    parser.add_argument("--high-threshold", type=float)
+    parser.add_argument("--recursive", action="store_true")
+    parser.add_argument("--cache-dir", type=Path)
+    parser.add_argument("--sample-frames", type=int, default=8)
+    parser.add_argument("--force-recompute", action="store_true")
+    parser.add_argument("--quiet", action="store_true")
 
 
 def run_caption(args: argparse.Namespace) -> None:
@@ -144,6 +200,13 @@ def run_warmup(args: argparse.Namespace) -> None:
 
 
 def run_serve_vllm(args: argparse.Namespace) -> None:
+    if importlib.util.find_spec("vllm") is None:
+        raise RuntimeError(
+            "vLLM is not installed in this Python environment. Install the server extra with "
+            "`uv sync --extra vllm`, or add it to your current install command: "
+            "`uv sync --extra collector --extra dev --extra vllm`."
+        )
+
     command = [
         sys.executable,
         "-m",
@@ -190,6 +253,82 @@ def run_collect_sakuga(args: argparse.Namespace) -> None:
     print(f"collected {len(result.collected)} clips")
     print(f"metadata: {result.metadata_path}")
     print(f"rejected: {result.rejected_path}")
+
+
+def run_dedupe_clips(args: argparse.Namespace) -> None:
+    config = DedupeConfig(
+        clips_dir=args.clips_dir,
+        keep_ratio=args.keep_ratio,
+        recursive=args.recursive,
+        rejected_dir=args.rejected_dir,
+        manifest_path=args.manifest_path,
+        cache_dir=args.cache_dir,
+        sample_frames=args.sample_frames,
+        model_batch_size=args.model_batch_size,
+        device=args.device,
+        seed=args.seed,
+        force_recompute=args.force_recompute,
+        dry_run=args.dry_run,
+        quiet=args.quiet,
+    )
+    result = DedupeRunner(config).run()
+    if not args.quiet:
+        action = "would reject" if result.dry_run else "rejected"
+        print(
+            "dedupe complete: "
+            f"{len(result.kept)} kept, {len(result.rejected)} {action} "
+            f"from {result.total} clips"
+        )
+        print(f"manifest: {result.manifest_path}")
+        print(f"rejected dir: {result.rejected_dir}")
+
+
+def run_preview_motion_filter(args: argparse.Namespace) -> None:
+    config = MotionPreviewConfig(
+        clips_dir=args.clips_dir,
+        low_threshold=args.low_threshold,
+        high_threshold=args.high_threshold,
+        recursive=args.recursive,
+        cache_dir=args.cache_dir,
+        sample_frames=args.sample_frames,
+        force_recompute=args.force_recompute,
+        quiet=args.quiet,
+        output_dir=args.output_dir,
+        examples_per_group=args.examples_per_group,
+    )
+    result = MotionPreviewRunner(config).run()
+    if not args.quiet:
+        print(
+            "motion preview complete: "
+            f"{result.rejected} would be rejected from {result.total} clips; "
+            f"{result.copied} examples copied"
+        )
+        print(f"preview dir: {result.output_dir}")
+        print(f"manifest: {result.manifest_path}")
+        print(f"scores: {result.scores_path}")
+
+
+def run_prune_motion_filter(args: argparse.Namespace) -> None:
+    config = MotionPruneConfig(
+        clips_dir=args.clips_dir,
+        low_threshold=args.low_threshold,
+        high_threshold=args.high_threshold,
+        recursive=args.recursive,
+        cache_dir=args.cache_dir,
+        sample_frames=args.sample_frames,
+        force_recompute=args.force_recompute,
+        quiet=args.quiet,
+        rejected_dir=args.rejected_dir,
+    )
+    result = MotionPruneRunner(config).run()
+    if not args.quiet:
+        print(
+            "motion pruning complete: "
+            f"{result.kept} kept, {result.rejected} moved from {result.total} clips"
+        )
+        print(f"rejected dir: {result.output_dir}")
+        print(f"manifest: {result.manifest_path}")
+        print(f"scores: {result.scores_path}")
 
 
 if __name__ == "__main__":

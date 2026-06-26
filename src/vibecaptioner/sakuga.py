@@ -8,7 +8,7 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 import httpx
 
@@ -18,6 +18,9 @@ from vibecaptioner.media import MediaError, probe_video, require_ffmpeg
 SAKUGABOORU_API_URL = "https://www.sakugabooru.com/post.json"
 VALID_VIDEO_EXTENSIONS = {"mp4", "webm", "mov", "mkv"}
 DETECTOR_MODES = {"both", "pyscenedetect", "transnetv2"}
+PYSCENEDETECT_MIN_SCENE_LEN = 1
+PYSCENEDETECT_THRESHOLD_MULTIPLIERS = (0.7, 0.85, 1.0, 1.2)
+TRANSNETV2_THRESHOLD_MULTIPLIERS = (0.8, 1.0, 1.2)
 
 
 class SakugaCollectionError(RuntimeError):
@@ -179,11 +182,11 @@ class SakugaCollectorConfig:
     min_frames: int = 9
     max_frames: int = 81
     timestamp_attempts: int = 5
-    detector_window_seconds: float = 8.0
-    detector_max_edge: int = 320
+    detector_window_seconds: float = 12.0
+    detector_max_edge: int = 480
     pyscenedetect_threshold: float = 27.0
     transnetv2_threshold: float = 0.5
-    transnetv2_device: str = "cpu"
+    transnetv2_device: str = "cuda"
     detectors: str = "both"
     discard_downloads: bool = False
     quiet: bool = False
@@ -383,7 +386,7 @@ class SakugaClipCollector:
                         detector_window.path,
                         total_frames=detector_window.frame_count,
                         threshold=self.config.pyscenedetect_threshold,
-                        min_scene_len=self.config.min_frames,
+                        min_scene_len=PYSCENEDETECT_MIN_SCENE_LEN,
                     ),
                     offset=detector_window.source_start_frame,
                     total_frames=total_frames,
@@ -507,17 +510,25 @@ def detect_pyscenedetect_scenes(
             "`uv sync --extra collector` or `pip install scenedetect[opencv]`."
         ) from exc
 
-    scenes = detect(
-        str(video_path),
-        ContentDetector(threshold=threshold, min_scene_len=min_scene_len),
-        show_progress=False,
-        start_in_scene=True,
-    )
-    intervals = [
-        SceneInterval(int(start.get_frames()), int(end.get_frames())).clamp(total_frames)
-        for start, end in scenes
-    ]
-    return _normalize_intervals(intervals, total_frames)
+    segmentations = []
+    for scene_threshold in _expanded_thresholds(
+        threshold,
+        PYSCENEDETECT_THRESHOLD_MULTIPLIERS,
+        min_value=1.0,
+    ):
+        scenes = detect(
+            str(video_path),
+            ContentDetector(threshold=scene_threshold, min_scene_len=max(1, min_scene_len)),
+            show_progress=False,
+            start_in_scene=True,
+        )
+        segmentations.append(
+            [
+                SceneInterval(int(start.get_frames()), int(end.get_frames())).clamp(total_frames)
+                for start, end in scenes
+            ]
+        )
+    return _merge_scene_segmentations(segmentations, total_frames)
 
 
 def detect_transnetv2_scenes(
@@ -531,12 +542,22 @@ def detect_transnetv2_scenes(
         str(video_path), quiet=True
     )
     predictions = single_frame_predictions.cpu().detach().numpy()
-    raw_scenes = model.predictions_to_scenes(predictions, threshold=threshold)
-    intervals = [
-        SceneInterval(int(start), int(end) + 1).clamp(total_frames)
-        for start, end in raw_scenes.tolist()
-    ]
-    return _normalize_intervals(intervals, total_frames)
+    segmentations = []
+    for scene_threshold in _expanded_thresholds(
+        threshold,
+        TRANSNETV2_THRESHOLD_MULTIPLIERS,
+        min_value=0.01,
+        max_value=0.99,
+    ):
+        raw_scenes = model.predictions_to_scenes(predictions, threshold=scene_threshold)
+        scene_rows = raw_scenes.tolist() if hasattr(raw_scenes, "tolist") else raw_scenes
+        segmentations.append(
+            [
+                SceneInterval(int(start), int(end) + 1).clamp(total_frames)
+                for start, end in scene_rows
+            ]
+        )
+    return _merge_scene_segmentations(segmentations, total_frames)
 
 
 def offset_intervals(
@@ -568,22 +589,34 @@ def combine_scene_intervals(
     full = SceneInterval(0, total_frames)
     py_interval = scene_containing(pyscenedetect_scenes, target_frame, total_frames)
     transnet_interval = scene_containing(transnetv2_scenes, target_frame, total_frames)
+    py_contains = py_interval.contains(target_frame)
+    transnet_contains = transnet_interval.contains(target_frame)
 
-    intersection = SceneInterval(
-        max(py_interval.start_frame, transnet_interval.start_frame),
-        min(py_interval.end_frame, transnet_interval.end_frame),
-    )
-    if intersection.contains(target_frame) and intersection.frame_count >= min_frames:
-        return CombinedScene(intersection, "intersection", py_interval, transnet_interval)
+    if py_contains and transnet_contains:
+        intersection = SceneInterval(
+            max(py_interval.start_frame, transnet_interval.start_frame),
+            min(py_interval.end_frame, transnet_interval.end_frame),
+        )
+        if intersection.contains(target_frame):
+            method = (
+                "intersection"
+                if intersection.frame_count >= min_frames
+                else "intersection_too_short"
+            )
+            return CombinedScene(intersection, method, py_interval, transnet_interval)
 
-    candidates = [
-        ("pyscenedetect", py_interval),
-        ("transnetv2", transnet_interval),
-    ]
+    candidates = []
+    if py_contains:
+        candidates.append(("pyscenedetect", py_interval))
+    if transnet_contains:
+        candidates.append(("transnetv2", transnet_interval))
     candidates.sort(key=lambda item: item[1].frame_count)
     for method, interval in candidates:
         if interval.contains(target_frame) and interval.frame_count >= min_frames:
             return CombinedScene(interval, method, py_interval, transnet_interval)
+    if candidates:
+        method, interval = candidates[0]
+        return CombinedScene(interval, f"{method}_too_short", py_interval, transnet_interval)
 
     union = SceneInterval(
         min(py_interval.start_frame, transnet_interval.start_frame),
@@ -723,8 +756,8 @@ def build_detector_window_command(
     source_path: Path,
     output_path: Path,
     *,
-    start_seconds: float,
-    duration_seconds: float,
+    start_frame: int,
+    end_frame: int,
     max_edge: int,
 ) -> list[str]:
     return [
@@ -733,14 +766,12 @@ def build_detector_window_command(
         "-loglevel",
         "error",
         "-y",
-        "-ss",
-        f"{start_seconds:.6f}",
         "-i",
         str(source_path),
-        "-t",
-        f"{duration_seconds:.6f}",
         "-vf",
         (
+            f"trim=start_frame={start_frame}:end_frame={end_frame},"
+            "setpts=PTS-STARTPTS,"
             "scale="
             f"'if(gte(iw,ih),{max_edge},-2)':"
             f"'if(gte(iw,ih),-2,{max_edge})'"
@@ -782,14 +813,17 @@ def render_detector_window(
     cache_dir.mkdir(parents=True, exist_ok=True)
     output_path = (
         cache_dir
-        / f"{_safe_stem(source_path.stem)}_f{source_start_frame}_{source_end_frame}_e{max_edge}.mp4"
+        / (
+            f"{_safe_stem(source_path.stem)}_f{source_start_frame}_{source_end_frame}"
+            f"_e{max_edge}_accurate.mp4"
+        )
     )
     if not output_path.exists() or output_path.stat().st_size == 0:
         command = build_detector_window_command(
             source_path,
             output_path,
-            start_seconds=source_start_frame / fps,
-            duration_seconds=(source_end_frame - source_start_frame) / fps,
+            start_frame=source_start_frame,
+            end_frame=source_end_frame,
             max_edge=max_edge,
         )
         result = subprocess.run(command, check=False, capture_output=True, text=True)
@@ -857,6 +891,48 @@ def count_video_frames(
     if fps and duration_seconds:
         return max(0, int(round(fps * duration_seconds)))
     raise MediaError(f"could not count frames in {video_path}")
+
+
+def _expanded_thresholds(
+    threshold: float,
+    multipliers: Sequence[float],
+    *,
+    min_value: float,
+    max_value: float | None = None,
+) -> tuple[float, ...]:
+    values = []
+    seen = set()
+    for multiplier in multipliers:
+        value = threshold * multiplier
+        value = max(min_value, value)
+        if max_value is not None:
+            value = min(max_value, value)
+        key = round(value, 6)
+        if key not in seen:
+            values.append(value)
+            seen.add(key)
+    return tuple(sorted(values))
+
+
+def _merge_scene_segmentations(
+    segmentations: Sequence[Sequence[SceneInterval]],
+    total_frames: int,
+) -> list[SceneInterval]:
+    boundaries = {0, total_frames}
+    for intervals in segmentations:
+        for interval in intervals:
+            clamped = interval.clamp(total_frames)
+            if clamped.frame_count > 0:
+                boundaries.add(clamped.start_frame)
+                boundaries.add(clamped.end_frame)
+
+    sorted_boundaries = sorted(boundaries)
+    merged = [
+        SceneInterval(start_frame, end_frame)
+        for start_frame, end_frame in zip(sorted_boundaries, sorted_boundaries[1:])
+        if end_frame > start_frame
+    ]
+    return _normalize_intervals(merged, total_frames)
 
 
 def _normalize_intervals(intervals: list[SceneInterval], total_frames: int) -> list[SceneInterval]:

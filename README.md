@@ -10,18 +10,35 @@ NVIDIA GPU machines. An Ollama adapter is included for simpler local setups.
 ## Install
 
 ```bash
-uv sync --extra dev
+python install.py
 ```
 
-The runtime also needs `ffmpeg` and `ffprobe` on `PATH`.
+The installer creates/syncs a local `.venv`, installs the default full feature set, selects
+a suitable PyTorch wheel where possible, checks `ffmpeg`/`ffprobe`, and prints actionable
+feedback if the environment is missing something.
+
+Useful installer variants:
+
+```bash
+python install.py --profile core          # captioning only, no collector/Torch
+python install.py --profile dev           # full install plus pytest
+python install.py --torch cu126           # force a PyTorch CUDA wheel
+python install.py --torch cpu             # force CPU Torch
+python install.py --no-uv                 # use stdlib venv + pip
+python install.py --dry-run               # show commands without running them
+```
 
 ## Typical Usage
 
 Start a model server once in a separate terminal. For vLLM:
 
 ```bash
+uv sync --extra collector --extra dev --extra vllm
 vibecaptioner serve-vllm --model Qwen/Qwen2.5-VL-7B-Instruct --port 8001
 ```
+
+The `collector` and `dev` extras do not install the vLLM server. If you only need to run
+the captioner against an already-running server, you can skip `--extra vllm`.
 
 Then caption a folder of clips:
 
@@ -142,15 +159,15 @@ Collected clips are written directly into `--output-dir`. Original downloads are
 under `.downloads/`, and `metadata.jsonl` records the source post, random timestamp,
 detector intervals, final frame range, and frame count.
 
-For speed, scene detection runs on a short low-resolution window around the random
-timestamp rather than on the whole source video. The defaults are `--detector-window-seconds 8`
-and `--detector-max-edge 320`, which is usually plenty for an 81-frame final clip. Increase
-the window if you want more conservative scene boundaries.
+Scene detection runs on an exact frame-trimmed low-resolution window around the random
+timestamp rather than on the whole source video. The defaults are `--detector-window-seconds 12`
+and `--detector-max-edge 480`, giving the detectors more context and detail around each
+candidate clip while keeping collection practical. Increase the window, or set it to `0`
+to scan the full source video, if you want the most conservative scene boundaries.
 
-By default the collector uses `--transnetv2-device cpu`. This avoids long CUDA
-initialization stalls and warnings on machines where PyTorch was installed for a newer
-CUDA runtime than the available NVIDIA driver. Pass `--transnetv2-device cuda` only on a
-machine where `python -c "import torch; print(torch.cuda.is_available())"` is clean.
+By default the collector uses `--transnetv2-device cuda`. If you need to avoid CUDA
+initialization stalls or warnings on a machine where PyTorch was installed for a newer
+CUDA runtime than the available NVIDIA driver, pass `--transnetv2-device cpu`.
 
 The collector dependency pins Torch to the 2.7.x line so normal installs resolve to
 CUDA 12.6-era wheels instead of drifting to the newest CUDA runtime. If you want to force
@@ -175,3 +192,68 @@ uv run vibecaptioner collect-sakuga "animated effects" \
   --output-dir sakuga_clips \
   --detectors pyscenedetect
 ```
+
+## Anime Clip Deduplication
+
+After collection, you can remove near-duplicate clips while keeping a diverse spread of
+semantic content, anime tags, motion strength, and visual style.
+
+Install the dedupe dependencies:
+
+```bash
+uv sync --extra dedupe --extra dev
+```
+
+Run a dry pass first:
+
+```bash
+uv run vibecaptioner dedupe-clips sakuga_clips \
+  --keep-ratio 0.7 \
+  --dry-run
+```
+
+Then move rejected clips into `sakuga_clips/.dedupe_rejected`:
+
+```bash
+uv run vibecaptioner dedupe-clips sakuga_clips --keep-ratio 0.7
+```
+
+The same workflow is available as a script:
+
+```bash
+uv run python scripts/dedupe_clips.py sakuga_clips --keep-ratio 0.7
+```
+
+The deduper samples frames from each clip, caches feature vectors under `.dedupe_cache/`,
+and writes `dedupe_manifest.json` with kept clips, rejected clips, nearest kept matches,
+similarity breakdowns, motion bins, and any hard duplicate relationships found from
+`metadata.jsonl`.
+
+For faster first passes on large collections, lower `--sample-frames` to 4. For machines
+with more VRAM or CPU memory, raise `--model-batch-size` from the default `32` so OpenCLIP
+and the anime tagger process more sampled frames per inference call.
+
+## Motion Threshold Preview And Pruning
+
+To tune motion thresholds before captioning, copy examples that would be filtered out:
+
+```bash
+uv run python scripts/preview_motion_filter.py sakuga_clips \
+  --low-threshold 0.35 \
+  --high-threshold 8.0
+```
+
+Preview examples are copied under `.motion_preview/`, while source clips stay untouched.
+The command also writes `motion_scores.csv` and `motion_preview_manifest.json` with every
+clip's score, decision, reason, and copied preview path.
+
+After reviewing the examples, move rejected clips aside with the same thresholds:
+
+```bash
+uv run python scripts/prune_motion_filter.py sakuga_clips \
+  --low-threshold 0.35 \
+  --high-threshold 8.0
+```
+
+Pruned clips are moved into `.motion_rejected/`, preserving nested paths. The pruner never
+deletes clips.
