@@ -23,7 +23,7 @@ collector = [
   "numpy>=1.26",
   "opencv-python>=4.9",
   "scenedetect>=0.7",
-  "torch>=2.2",
+  "torch==2.7.1",
   "transnetv2-pytorch>=1.0.5",
 ]
 dev = [

@@ -12,11 +12,14 @@ from vibecaptioner.sakuga import (
     SceneInterval,
     best_valid_ltx_frame_count,
     build_extract_ltx_clip_command,
+    build_detector_window_command,
+    combine_detector_scenes,
     combine_scene_intervals,
     count_video_frames,
     extract_ltx_clip,
     is_valid_ltx_frame_count,
     plan_ltx_clip,
+    render_detector_window,
     valid_ltx_frame_counts,
 )
 
@@ -61,6 +64,19 @@ def test_combine_scene_intervals_falls_back_to_detector_interval() -> None:
     )
     assert combined.method == "pyscenedetect"
     assert combined.interval == SceneInterval(0, 100)
+
+
+def test_combine_detector_scenes_can_use_single_detector() -> None:
+    combined = combine_detector_scenes(
+        pyscenedetect_scenes=[SceneInterval(10, 90)],
+        transnetv2_scenes=[SceneInterval(20, 80)],
+        detector_mode="pyscenedetect",
+        target_frame=50,
+        total_frames=100,
+        min_frames=9,
+    )
+    assert combined.method == "pyscenedetect"
+    assert combined.interval == SceneInterval(10, 90)
 
 
 def test_plan_ltx_clip_centers_timestamp_and_uses_largest_valid_count() -> None:
@@ -139,6 +155,20 @@ def test_build_extract_ltx_clip_command_uses_frame_trim() -> None:
     assert command[-1] == "out.mp4"
 
 
+def test_build_detector_window_command_uses_fast_seek_and_low_res_scale() -> None:
+    command = build_detector_window_command(
+        Path("source.mp4"),
+        Path("window.mp4"),
+        start_seconds=12.5,
+        duration_seconds=8.0,
+        max_edge=320,
+    )
+    assert command[command.index("-ss") + 1] == "12.500000"
+    assert command[command.index("-t") + 1] == "8.000000"
+    assert "320" in command[command.index("-vf") + 1]
+    assert command[command.index("-preset") + 1] == "ultrafast"
+
+
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is not installed")
 @pytest.mark.skipif(shutil.which("ffprobe") is None, reason="ffprobe is not installed")
 def test_extract_ltx_clip_outputs_exact_valid_frame_count(tmp_path: Path) -> None:
@@ -164,4 +194,41 @@ def test_extract_ltx_clip_outputs_exact_valid_frame_count(tmp_path: Path) -> Non
 
     extract_ltx_clip(source, output, start_frame=10, frame_count=81)
 
-    assert count_video_frames(output) == 81
+    assert count_video_frames(output, exact=True) == 81
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is not installed")
+@pytest.mark.skipif(shutil.which("ffprobe") is None, reason="ffprobe is not installed")
+def test_render_detector_window_outputs_short_low_res_clip(tmp_path: Path) -> None:
+    source = tmp_path / "source.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=640x360:rate=25:duration=6",
+            "-pix_fmt",
+            "yuv420p",
+            str(source),
+        ],
+        check=True,
+    )
+
+    window = render_detector_window(
+        source,
+        tmp_path / "windows",
+        target_frame=75,
+        total_frames=150,
+        fps=25,
+        window_seconds=2,
+        max_edge=160,
+    )
+
+    assert window.source_start_frame == 50
+    assert window.frame_count <= 60
+    assert window.path.exists()

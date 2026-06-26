@@ -53,6 +53,21 @@ class CameraDescription(StrictModel):
     composition: str = ""
 
 
+class AnimeTerminologyDescription(StrictModel):
+    animation_style: str = ""
+    techniques: list[str] = Field(default_factory=list)
+    smears: list[str] = Field(default_factory=list)
+    holds: list[str] = Field(default_factory=list)
+    mouth_flaps: list[str] = Field(default_factory=list)
+    impact_frames: list[str] = Field(default_factory=list)
+    speed_lines: list[str] = Field(default_factory=list)
+    effects_animation: list[str] = Field(default_factory=list)
+    limited_animation: list[str] = Field(default_factory=list)
+    compositing_or_camera_tricks: list[str] = Field(default_factory=list)
+    timing_notes: str = ""
+    confidence: float = Field(default=0.5, ge=0, le=1)
+
+
 class TimelineEvent(StrictModel):
     start_seconds: float = Field(default=0, ge=0)
     end_seconds: float = Field(default=0, ge=0)
@@ -92,6 +107,7 @@ class SceneDescription(StrictModel):
     objects: list[ObjectEntity] = Field(default_factory=list)
     environment: EnvironmentDescription = Field(default_factory=EnvironmentDescription)
     camera: CameraDescription = Field(default_factory=CameraDescription)
+    anime: AnimeTerminologyDescription = Field(default_factory=AnimeTerminologyDescription)
     timeline: list[TimelineEvent] = Field(default_factory=list)
     audio: AudioDescription = Field(default_factory=AudioDescription)
     uncertainties: list[str] = Field(default_factory=list)
@@ -111,4 +127,3 @@ class FailureRecord(StrictModel):
     status: Literal["not_captionable", "error"]
     reason: str
     verification: VerificationReport | None = None
-

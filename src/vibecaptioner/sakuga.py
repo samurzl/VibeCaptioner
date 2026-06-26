@@ -5,6 +5,7 @@ import math
 import random
 import re
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -16,6 +17,7 @@ from vibecaptioner.media import MediaError, probe_video, require_ffmpeg
 
 SAKUGABOORU_API_URL = "https://www.sakugabooru.com/post.json"
 VALID_VIDEO_EXTENSIONS = {"mp4", "webm", "mov", "mkv"}
+DETECTOR_MODES = {"both", "pyscenedetect", "transnetv2"}
 
 
 class SakugaCollectionError(RuntimeError):
@@ -96,6 +98,14 @@ class CombinedScene:
 
 
 @dataclass(frozen=True)
+class DetectorWindow:
+    path: Path
+    source_start_frame: int
+    source_end_frame: int
+    frame_count: int
+
+
+@dataclass(frozen=True)
 class ClipPlan:
     start_frame: int
     frame_count: int
@@ -169,14 +179,22 @@ class SakugaCollectorConfig:
     min_frames: int = 9
     max_frames: int = 81
     timestamp_attempts: int = 5
+    detector_window_seconds: float = 8.0
+    detector_max_edge: int = 320
     pyscenedetect_threshold: float = 27.0
     transnetv2_threshold: float = 0.5
-    transnetv2_device: str = "auto"
+    transnetv2_device: str = "cpu"
+    detectors: str = "both"
     discard_downloads: bool = False
+    quiet: bool = False
 
     @property
     def downloads_dir(self) -> Path:
         return self.output_dir / ".downloads"
+
+    @property
+    def detector_windows_dir(self) -> Path:
+        return self.output_dir / ".detector_windows"
 
     @property
     def metadata_path(self) -> Path:
@@ -247,7 +265,7 @@ class SakugaClient:
         with self.client.stream("GET", post.file_url) as response:
             response.raise_for_status()
             with temporary.open("wb") as handle:
-                for chunk in response.iter_bytes():
+                for chunk in response.iter_bytes(chunk_size=1024 * 1024):
                     if chunk:
                         handle.write(chunk)
         temporary.replace(destination)
@@ -258,6 +276,8 @@ class SakugaClipCollector:
     def __init__(self, config: SakugaCollectorConfig, client: SakugaClient | None = None) -> None:
         if config.count < 1:
             raise ValueError("count must be at least 1")
+        if config.detectors not in DETECTOR_MODES:
+            raise ValueError(f"detectors must be one of: {', '.join(sorted(DETECTOR_MODES))}")
         self.config = config
         self.client = client or SakugaClient()
         self.random = random.Random(config.seed)
@@ -271,6 +291,11 @@ class SakugaClipCollector:
         collected: list[CollectedClip] = []
         rejected: list[RejectedVideo] = []
 
+        self._log(
+            f"collecting {self.config.count} clips for query {self.config.query!r} "
+            f"using detectors={self.config.detectors}, transnetv2_device={self.config.transnetv2_device}"
+        )
+
         for post in self.client.iter_posts(
             self.config.query,
             page_limit=self.config.page_limit,
@@ -281,16 +306,28 @@ class SakugaClipCollector:
             if len(collected) >= self.config.count:
                 break
             try:
+                self._log(f"[post {post.id}] downloading {post.file_url}")
+                started = time.monotonic()
                 source_path = self.client.download(post, self.config.downloads_dir)
+                self._log(
+                    f"[post {post.id}] downloaded to {source_path} "
+                    f"({source_path.stat().st_size / 1_000_000:.1f} MB, {time.monotonic() - started:.1f}s)"
+                )
                 clip = self._try_collect_from_post(post, source_path, index=len(collected) + 1)
                 collected.append(clip)
                 _append_jsonl(self.config.metadata_path, clip.to_json())
+                self._log(
+                    f"[post {post.id}] wrote {clip.output_path.name} "
+                    f"({clip.frame_count} frames, method={clip.scene_method}); "
+                    f"{len(collected)}/{self.config.count} collected"
+                )
                 if self.config.discard_downloads:
                     source_path.unlink(missing_ok=True)
             except Exception as exc:
                 rejection = RejectedVideo(post_id=post.id, file_url=post.file_url, reason=str(exc))
                 rejected.append(rejection)
                 _append_jsonl(self.config.rejected_path, rejection.to_json())
+                self._log(f"[post {post.id}] rejected: {exc}")
 
         if len(collected) < self.config.count:
             reason = f"exhausted query before collecting requested {self.config.count} clips"
@@ -306,30 +343,77 @@ class SakugaClipCollector:
         )
 
     def _try_collect_from_post(self, post: SakugaPost, source_path: Path, *, index: int) -> CollectedClip:
+        self._log(f"[post {post.id}] probing video")
         metadata = probe_video(source_path)
         total_frames = count_video_frames(source_path, metadata.fps, metadata.duration_seconds)
         if total_frames < self.config.min_frames:
             raise SakugaCollectionError(f"video has only {total_frames} frames")
-
-        pyscenes = detect_pyscenedetect_scenes(
-            source_path,
-            total_frames=total_frames,
-            threshold=self.config.pyscenedetect_threshold,
-            min_scene_len=self.config.min_frames,
-        )
-        transnet_scenes = detect_transnetv2_scenes(
-            source_path,
-            total_frames=total_frames,
-            threshold=self.config.transnetv2_threshold,
-            model=self._get_transnet_model(),
+        self._log(
+            f"[post {post.id}] video metadata: {metadata.width}x{metadata.height}, "
+            f"{metadata.duration_seconds:.2f}s, {metadata.fps:.3f} fps, ~{total_frames} frames"
         )
 
         last_reason = "no timestamp produced a valid LTX frame count"
         for _ in range(self.config.timestamp_attempts):
             target_frame = self.random.randrange(0, total_frames)
-            combined = combine_scene_intervals(
-                pyscenes,
-                transnet_scenes,
+            detector_window = render_detector_window(
+                source_path,
+                self.config.detector_windows_dir,
+                target_frame=target_frame,
+                total_frames=total_frames,
+                fps=metadata.fps,
+                window_seconds=self.config.detector_window_seconds,
+                max_edge=self.config.detector_max_edge,
+            )
+            self._log(
+                f"[post {post.id}] detector window frames "
+                f"{detector_window.source_start_frame}-{detector_window.source_end_frame} "
+                f"({detector_window.frame_count} frames)"
+            )
+
+            pyscenes = [SceneInterval(detector_window.source_start_frame, detector_window.source_end_frame)]
+            transnet_scenes = [
+                SceneInterval(detector_window.source_start_frame, detector_window.source_end_frame)
+            ]
+            if self.config.detectors in {"both", "pyscenedetect"}:
+                self._log(f"[post {post.id}] running PySceneDetect on detector window")
+                started = time.monotonic()
+                pyscenes = offset_intervals(
+                    detect_pyscenedetect_scenes(
+                        detector_window.path,
+                        total_frames=detector_window.frame_count,
+                        threshold=self.config.pyscenedetect_threshold,
+                        min_scene_len=self.config.min_frames,
+                    ),
+                    offset=detector_window.source_start_frame,
+                    total_frames=total_frames,
+                )
+                self._log(
+                    f"[post {post.id}] PySceneDetect found {len(pyscenes)} local scenes "
+                    f"({time.monotonic() - started:.1f}s)"
+                )
+            if self.config.detectors in {"both", "transnetv2"}:
+                self._log(f"[post {post.id}] running TransNetV2 on detector window")
+                started = time.monotonic()
+                transnet_scenes = offset_intervals(
+                    detect_transnetv2_scenes(
+                        detector_window.path,
+                        total_frames=detector_window.frame_count,
+                        threshold=self.config.transnetv2_threshold,
+                        model=self._get_transnet_model(),
+                    ),
+                    offset=detector_window.source_start_frame,
+                    total_frames=total_frames,
+                )
+                self._log(
+                    f"[post {post.id}] TransNetV2 found {len(transnet_scenes)} local scenes "
+                    f"({time.monotonic() - started:.1f}s)"
+                )
+
+            combined = combine_detector_scenes(
+                pyscenedetect_scenes=pyscenes,
+                transnetv2_scenes=transnet_scenes,
+                detector_mode=self.config.detectors,
                 target_frame=target_frame,
                 total_frames=total_frames,
                 min_frames=self.config.min_frames,
@@ -350,8 +434,17 @@ class SakugaClipCollector:
                 continue
 
             output_path = self._output_path(post, index, plan)
+            self._log(
+                f"[post {post.id}] extracting frames {plan.start_frame}-{plan.end_frame} "
+                f"({plan.frame_count} frames)"
+            )
             extract_ltx_clip(source_path, output_path, plan.start_frame, plan.frame_count)
-            actual_frames = count_video_frames(output_path, metadata.fps, plan.frame_count / metadata.fps)
+            actual_frames = count_video_frames(
+                output_path,
+                metadata.fps,
+                plan.frame_count / metadata.fps,
+                exact=True,
+            )
             if is_valid_ltx_frame_count(
                 actual_frames,
                 min_frames=self.config.min_frames,
@@ -385,12 +478,17 @@ class SakugaClipCollector:
                     "TransNetV2 is not installed. Install collector dependencies with "
                     "`uv sync --extra collector` or `pip install transnetv2-pytorch`."
                 ) from exc
+            self._log(f"initializing TransNetV2 on {self.config.transnetv2_device}")
             self._transnet_model = TransNetV2(device=self.config.transnetv2_device)
         return self._transnet_model
 
     def _output_path(self, post: SakugaPost, index: int, plan: ClipPlan) -> Path:
         stem = f"{index:05d}_{post.id}_{_safe_stem(post.md5)[:10]}_f{plan.start_frame}_{plan.frame_count}"
         return self.config.output_dir / f"{stem}.mp4"
+
+    def _log(self, message: str) -> None:
+        if not self.config.quiet:
+            print(message, flush=True)
 
 
 def detect_pyscenedetect_scenes(
@@ -441,6 +539,24 @@ def detect_transnetv2_scenes(
     return _normalize_intervals(intervals, total_frames)
 
 
+def offset_intervals(
+    intervals: list[SceneInterval],
+    *,
+    offset: int,
+    total_frames: int,
+) -> list[SceneInterval]:
+    return _normalize_intervals(
+        [
+            SceneInterval(
+                interval.start_frame + offset,
+                interval.end_frame + offset,
+            )
+            for interval in intervals
+        ],
+        total_frames,
+    )
+
+
 def combine_scene_intervals(
     pyscenedetect_scenes: list[SceneInterval],
     transnetv2_scenes: list[SceneInterval],
@@ -477,6 +593,31 @@ def combine_scene_intervals(
         return CombinedScene(union, "union", py_interval, transnet_interval)
 
     return CombinedScene(full, "full_video", py_interval, transnet_interval)
+
+
+def combine_detector_scenes(
+    *,
+    pyscenedetect_scenes: list[SceneInterval],
+    transnetv2_scenes: list[SceneInterval],
+    detector_mode: str,
+    target_frame: int,
+    total_frames: int,
+    min_frames: int,
+) -> CombinedScene:
+    full = SceneInterval(0, total_frames)
+    py_interval = scene_containing(pyscenedetect_scenes, target_frame, total_frames)
+    transnet_interval = scene_containing(transnetv2_scenes, target_frame, total_frames)
+    if detector_mode == "pyscenedetect":
+        return CombinedScene(py_interval, "pyscenedetect", py_interval, full)
+    if detector_mode == "transnetv2":
+        return CombinedScene(transnet_interval, "transnetv2", full, transnet_interval)
+    return combine_scene_intervals(
+        pyscenedetect_scenes,
+        transnetv2_scenes,
+        target_frame=target_frame,
+        total_frames=total_frames,
+        min_frames=min_frames,
+    )
 
 
 def scene_containing(
@@ -578,6 +719,97 @@ def build_extract_ltx_clip_command(
     ]
 
 
+def build_detector_window_command(
+    source_path: Path,
+    output_path: Path,
+    *,
+    start_seconds: float,
+    duration_seconds: float,
+    max_edge: int,
+) -> list[str]:
+    return [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        f"{start_seconds:.6f}",
+        "-i",
+        str(source_path),
+        "-t",
+        f"{duration_seconds:.6f}",
+        "-vf",
+        (
+            "scale="
+            f"'if(gte(iw,ih),{max_edge},-2)':"
+            f"'if(gte(iw,ih),-2,{max_edge})'"
+        ),
+        "-an",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "28",
+        "-pix_fmt",
+        "yuv420p",
+        str(output_path),
+    ]
+
+
+def render_detector_window(
+    source_path: Path,
+    cache_dir: Path,
+    *,
+    target_frame: int,
+    total_frames: int,
+    fps: float,
+    window_seconds: float,
+    max_edge: int,
+) -> DetectorWindow:
+    if fps <= 0:
+        raise MediaError(f"cannot render detector window without a positive fps for {source_path}")
+    if window_seconds <= 0:
+        source_start_frame = 0
+        source_end_frame = total_frames
+    else:
+        half_window_frames = max(1, int(round((window_seconds * fps) / 2)))
+        source_start_frame = max(0, target_frame - half_window_frames)
+        source_end_frame = min(total_frames, target_frame + half_window_frames + 1)
+    source_end_frame = max(source_start_frame + 1, source_end_frame)
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    output_path = (
+        cache_dir
+        / f"{_safe_stem(source_path.stem)}_f{source_start_frame}_{source_end_frame}_e{max_edge}.mp4"
+    )
+    if not output_path.exists() or output_path.stat().st_size == 0:
+        command = build_detector_window_command(
+            source_path,
+            output_path,
+            start_seconds=source_start_frame / fps,
+            duration_seconds=(source_end_frame - source_start_frame) / fps,
+            max_edge=max_edge,
+        )
+        result = subprocess.run(command, check=False, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise MediaError(f"ffmpeg failed to render detector window: {result.stderr.strip()}")
+
+    actual_frames = count_video_frames(
+        output_path,
+        fps,
+        (source_end_frame - source_start_frame) / fps,
+        exact=True,
+    )
+    return DetectorWindow(
+        path=output_path,
+        source_start_frame=source_start_frame,
+        source_end_frame=min(total_frames, source_start_frame + actual_frames),
+        frame_count=actual_frames,
+    )
+
+
 def extract_ltx_clip(source_path: Path, output_path: Path, start_frame: int, frame_count: int) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     command = build_extract_ltx_clip_command(source_path, output_path, start_frame, frame_count)
@@ -586,7 +818,13 @@ def extract_ltx_clip(source_path: Path, output_path: Path, start_frame: int, fra
         raise MediaError(f"ffmpeg failed to extract clip: {result.stderr.strip()}")
 
 
-def count_video_frames(video_path: Path, fps: float | None = None, duration_seconds: float | None = None) -> int:
+def count_video_frames(
+    video_path: Path,
+    fps: float | None = None,
+    duration_seconds: float | None = None,
+    *,
+    exact: bool = False,
+) -> int:
     require_ffmpeg()
     command = [
         "ffprobe",
@@ -594,13 +832,18 @@ def count_video_frames(video_path: Path, fps: float | None = None, duration_seco
         "error",
         "-select_streams",
         "v:0",
-        "-count_frames",
-        "-show_entries",
-        "stream=nb_read_frames,nb_frames",
-        "-of",
-        "json",
-        str(video_path),
     ]
+    if exact:
+        command.append("-count_frames")
+    command.extend(
+        [
+            "-show_entries",
+            "stream=nb_read_frames,nb_frames",
+            "-of",
+            "json",
+            str(video_path),
+        ]
+    )
     result = subprocess.run(command, check=False, capture_output=True, text=True)
     if result.returncode == 0:
         payload = json.loads(result.stdout)

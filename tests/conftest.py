@@ -84,6 +84,20 @@ def scene_payload(score: float = 0.9, status: str = "unverified") -> dict[str, A
             "focus": "subject",
             "composition": "centered",
         },
+        "anime": {
+            "animation_style": "simple anime-style character animation",
+            "techniques": ["held pose"],
+            "smears": [],
+            "holds": ["brief hold on the standing pose"],
+            "mouth_flaps": [],
+            "impact_frames": [],
+            "speed_lines": [],
+            "effects_animation": [],
+            "limited_animation": ["minimal body motion between poses"],
+            "compositing_or_camera_tricks": [],
+            "timing_notes": "The motion reads as simple limited animation.",
+            "confidence": 0.7,
+        },
         "timeline": [
             {
                 "start_seconds": 0,
@@ -129,4 +143,3 @@ def metadata_payload() -> dict[str, Any]:
 
 def read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
-

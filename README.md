@@ -141,3 +141,37 @@ uv run vibecaptioner collect-sakuga "animated effects" \
 Collected clips are written directly into `--output-dir`. Original downloads are cached
 under `.downloads/`, and `metadata.jsonl` records the source post, random timestamp,
 detector intervals, final frame range, and frame count.
+
+For speed, scene detection runs on a short low-resolution window around the random
+timestamp rather than on the whole source video. The defaults are `--detector-window-seconds 8`
+and `--detector-max-edge 320`, which is usually plenty for an 81-frame final clip. Increase
+the window if you want more conservative scene boundaries.
+
+By default the collector uses `--transnetv2-device cpu`. This avoids long CUDA
+initialization stalls and warnings on machines where PyTorch was installed for a newer
+CUDA runtime than the available NVIDIA driver. Pass `--transnetv2-device cuda` only on a
+machine where `python -c "import torch; print(torch.cuda.is_available())"` is clean.
+
+The collector dependency pins Torch to the 2.7.x line so normal installs resolve to
+CUDA 12.6-era wheels instead of drifting to the newest CUDA runtime. If you want to force
+an exact wheel for the current machine, run:
+
+```bash
+uv run python scripts/install_torch_for_driver.py
+```
+
+That helper reads `nvidia-smi` and selects the official PyTorch `cu128`, `cu126`, `cu118`,
+or CPU wheel index. You can override it explicitly:
+
+```bash
+uv run python scripts/install_torch_for_driver.py --target cu126
+```
+
+For faster debugging, use only PySceneDetect:
+
+```bash
+uv run vibecaptioner collect-sakuga "animated effects" \
+  --count 5 \
+  --output-dir sakuga_clips \
+  --detectors pyscenedetect
+```

@@ -76,10 +76,34 @@ def build_parser() -> argparse.ArgumentParser:
     sakuga.add_argument("--min-frames", type=int, default=9)
     sakuga.add_argument("--max-frames", type=int, default=81)
     sakuga.add_argument("--timestamp-attempts", type=int, default=5)
+    sakuga.add_argument(
+        "--detector-window-seconds",
+        type=float,
+        default=8.0,
+        help="Seconds of low-res video around each random timestamp to run scene detectors on.",
+    )
+    sakuga.add_argument(
+        "--detector-max-edge",
+        type=int,
+        default=320,
+        help="Max edge for the low-res detector window.",
+    )
     sakuga.add_argument("--pyscenedetect-threshold", type=float, default=27.0)
     sakuga.add_argument("--transnetv2-threshold", type=float, default=0.5)
-    sakuga.add_argument("--transnetv2-device", default="auto", choices=["auto", "cuda", "cpu", "mps"])
+    sakuga.add_argument(
+        "--detectors",
+        default="both",
+        choices=["both", "pyscenedetect", "transnetv2"],
+        help="Use both detectors or one detector for faster debugging/collection.",
+    )
+    sakuga.add_argument(
+        "--transnetv2-device",
+        default="cpu",
+        choices=["auto", "cuda", "cpu", "mps"],
+        help="Default is cpu to avoid slow CUDA initialization on mismatched drivers.",
+    )
     sakuga.add_argument("--discard-downloads", action="store_true")
+    sakuga.add_argument("--quiet", action="store_true")
     sakuga.set_defaults(func=run_collect_sakuga)
 
     return parser
@@ -153,10 +177,14 @@ def run_collect_sakuga(args: argparse.Namespace) -> None:
         min_frames=args.min_frames,
         max_frames=args.max_frames,
         timestamp_attempts=args.timestamp_attempts,
+        detector_window_seconds=args.detector_window_seconds,
+        detector_max_edge=args.detector_max_edge,
         pyscenedetect_threshold=args.pyscenedetect_threshold,
         transnetv2_threshold=args.transnetv2_threshold,
         transnetv2_device=args.transnetv2_device,
+        detectors=args.detectors,
         discard_downloads=args.discard_downloads,
+        quiet=args.quiet,
     )
     result = SakugaClipCollector(config, client=SakugaClient()).run()
     print(f"collected {len(result.collected)} clips")

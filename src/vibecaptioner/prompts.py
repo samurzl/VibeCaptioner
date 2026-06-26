@@ -27,7 +27,10 @@ def draft_prompt(metadata: ClipMetadata) -> str:
 
 Use the high-resolution sparse-frame view to identify subjects, objects, environment,
 camera framing, visual style, and the broad timeline. Keep IDs stable and descriptive,
-such as "subject_1" or "object_1". Fill every top-level field.
+such as "subject_1" or "object_1". Fill every top-level field, including the anime
+section when animation-specific terminology is visible. Use concrete terms such as
+smears, holds, mouth flaps, impact frames, speed lines, limited animation, effects
+animation, or compositing tricks only when supported by the clip.
 
 Clip metadata:
 {metadata_context(metadata)}
@@ -37,9 +40,11 @@ Clip metadata:
 def refine_prompt(metadata: ClipMetadata, scene: SceneDescription) -> str:
     return f"""Refine the current structured scene JSON using the motion-focused clip view.
 
-Prioritize temporal order, gestures, interactions, object motion, camera movement, and
-anything the sparse-frame pass may have missed. Preserve correct details, remove details
-that are not supported, and keep stable entity IDs when possible.
+Prioritize temporal order, gestures, interactions, object motion, camera movement,
+animation timing, and anything the sparse-frame pass may have missed. Refine the anime
+section with supported terminology for smears, holds, mouth flaps, impact frames, speed
+lines, effects animation, limited animation, and timing. Preserve correct details,
+remove details that are not supported, and keep stable entity IDs when possible.
 
 Clip metadata:
 {metadata_context(metadata)}
@@ -76,7 +81,9 @@ def escalated_refine_prompt(metadata: ClipMetadata, scene: SceneDescription) -> 
 scene JSON using this higher-detail media view.
 
 Keep only details that are supported by the video. If a detail is uncertain, put it in
-uncertainties instead of stating it as fact.
+uncertainties instead of stating it as fact. Re-check the anime section for visible
+animation terminology such as smears, holds, mouth flaps, impact frames, speed lines,
+limited animation, effects animation, compositing tricks, and timing.
 
 Clip metadata:
 {metadata_context(metadata)}
@@ -94,6 +101,9 @@ Requirements:
 - One natural-language paragraph only.
 - Include concrete subjects, objects, actions, environment, camera/framing/motion, and
   audible content when present.
+- Include anime or animation terminology from the structured anime section when present
+  and useful, such as smears, holds, mouth flaps, impact frames, speed lines, limited
+  animation, effects animation, or timing.
 - Avoid unsupported names, brands, relationships, dialogue, and intent.
 - Do not mention confidence scores, verification, JSON, fields, or uncertainty mechanics.
 - Do not add details that are absent from the JSON.
@@ -115,4 +125,3 @@ Previous response:
 
 Return a corrected JSON object only. Do not include markdown or explanation.
 """
-
