@@ -9,6 +9,7 @@ import sys
 
 
 TORCH_VERSION = "2.7.1"
+TORCHVISION_VERSION = "0.22.1"
 CUDA_INDEXES = {
     "cu128": "https://download.pytorch.org/whl/cu128",
     "cu126": "https://download.pytorch.org/whl/cu126",
@@ -19,7 +20,9 @@ CUDA_INDEXES = {
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Install a PyTorch wheel compatible with the detected NVIDIA driver."
+        description=(
+            "Install PyTorch and TorchVision wheels compatible with the detected NVIDIA driver."
+        )
     )
     parser.add_argument(
         "--target",
@@ -37,7 +40,7 @@ def main() -> None:
     target = args.target or detect_target()
     index_url = CUDA_INDEXES[target]
     command = build_install_command(args.python, target)
-    print(f"selected PyTorch target: {target} ({index_url})")
+    print(f"selected PyTorch/TorchVision target: {target} ({index_url})")
     print(" ".join(command))
     if not args.dry_run:
         subprocess.run(command, check=True)
@@ -68,6 +71,7 @@ def build_install_command(python_executable: str, target: str) -> list[str]:
             python_executable,
             "--reinstall",
             f"torch=={TORCH_VERSION}",
+            f"torchvision=={TORCHVISION_VERSION}",
             "--index-url",
             index_url,
         ]
@@ -79,6 +83,7 @@ def build_install_command(python_executable: str, target: str) -> list[str]:
         "--upgrade",
         "--force-reinstall",
         f"torch=={TORCH_VERSION}",
+        f"torchvision=={TORCHVISION_VERSION}",
         "--index-url",
         index_url,
     ]

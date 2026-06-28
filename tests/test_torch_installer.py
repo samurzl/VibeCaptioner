@@ -37,5 +37,5 @@ def test_build_install_command_prefers_uv_when_available(monkeypatch) -> None:
     command = module.build_install_command("/venv/bin/python", "cu126")
     assert command[:5] == ["uv", "pip", "install", "--python", "/venv/bin/python"]
     assert "torch==2.7.1" in command
+    assert "torchvision==0.22.1" in command
     assert command[-1].endswith("/cu126")
-

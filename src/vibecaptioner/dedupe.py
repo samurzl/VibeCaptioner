@@ -6,12 +6,18 @@ import json
 import math
 import random
 import shutil
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
 from vibecaptioner.media import probe_video, require_ffmpeg
-from vibecaptioner.motion_filter import motion_features_from_frames
+from vibecaptioner.motion_filter import (
+    MOTION_METRIC_VERSION,
+    MotionFilterDependencyError,
+    TorchvisionRaftMotionEstimator,
+    motion_features_from_frames,
+)
 from vibecaptioner.schema import ClipMetadata
 
 
@@ -27,6 +33,8 @@ DEFAULT_CLIP_PRETRAINED = "laion2b_s34b_b79k"
 DEFAULT_WD_REPO = "SmilingWolf/wd-v1-4-convnext-tagger-v2"
 DEFAULT_WD_MODEL = "model.onnx"
 DEFAULT_WD_TAGS = "selected_tags.csv"
+DEDUPE_FEATURE_VERSION = "frame-count-balance-v1"
+FRAME_COUNT_BALANCE_WEIGHT = 0.04
 
 
 class DedupeError(RuntimeError):
@@ -47,6 +55,7 @@ class SampledClip:
     path: Path
     frames: list[Any]
     metadata: ClipMetadata
+    total_frames: int
 
 
 @dataclass(frozen=True)
@@ -217,12 +226,19 @@ class DedupeRunner:
         extractor: FeatureExtractor | None = None,
     ) -> None:
         self.config = config
-        self.extractor = extractor or ClipFeatureExtractor(config)
+        self.extractor = extractor
 
     def run(self) -> DedupeResult:
+        mode = "dry run" if self.config.dry_run else "run"
+        self._log(f"dedupe: starting {mode} in {self.config.clips_dir.resolve()}")
         require_ffmpeg()
         clips = discover_video_clips(self.config.clips_dir, recursive=self.config.recursive)
         target_keep = target_keep_count(len(clips), self.config.keep_ratio)
+        self._log(
+            f"dedupe: found {format_count(len(clips), 'clip')}; "
+            f"target keep count is {target_keep}"
+            + (" (dry run: files will not be moved)" if self.config.dry_run else "")
+        )
         if not clips:
             result = DedupeResult(
                 total=0,
@@ -234,13 +250,21 @@ class DedupeRunner:
                 duplicate_relationships=[],
                 dry_run=self.config.dry_run,
             )
+            self._log(f"dedupe: writing manifest to {result.manifest_path}")
             self._write_manifest(result, {}, {})
             return result
 
+        extractor = self.extractor
+        if extractor is None:
+            self._log("dedupe: initializing feature extractor")
+            extractor = ClipFeatureExtractor(self.config)
+            self.extractor = extractor
+        self._log("dedupe: extracting clip features")
         features = {
             clip.resolve(): feature.with_path(clip.resolve())
-            for clip, feature in zip(clips, extract_features(self.extractor, clips))
+            for clip, feature in zip(clips, extract_features(extractor, clips))
         }
+        self._log("dedupe: feature extraction complete; checking metadata overlaps")
         metadata = load_collection_metadata(self.config.clips_dir / "metadata.jsonl")
         duplicate_relationships = find_metadata_duplicates(features, metadata)
         duplicate_paths = {relationship.duplicate.resolve() for relationship in duplicate_relationships}
@@ -248,10 +272,15 @@ class DedupeRunner:
             path: feature for path, feature in features.items() if path not in duplicate_paths
         }
 
+        self._log(
+            f"dedupe: selecting {min(target_keep, len(candidate_features))} diverse clips "
+            f"from {len(candidate_features)} candidates"
+        )
         selected = select_diverse_clips(
             list(candidate_features.values()),
             min(target_keep, len(candidate_features)),
             seed=self.config.seed,
+            progress=self._report_selection_progress,
         )
         selected_paths = {path.resolve() for path in selected}
         motion_bins = assign_motion_bins(list(features.values()))
@@ -260,16 +289,27 @@ class DedupeRunner:
         }
 
         rejected_paths = [path for path in features if path not in selected_paths]
-        rejected = [
-            self._build_rejection(
-                path,
-                features,
-                selected_paths,
-                motion_bins,
-                duplicate_by_path.get(path),
+        self._log(f"dedupe: comparing {len(rejected_paths)} rejected clips to the kept set")
+        rejected = []
+        for index, path in enumerate(
+            sorted(rejected_paths, key=lambda item: str(item)),
+            start=1,
+        ):
+            rejected.append(
+                self._build_rejection(
+                    path,
+                    features,
+                    selected_paths,
+                    motion_bins,
+                    duplicate_by_path.get(path),
+                )
             )
-            for path in sorted(rejected_paths, key=lambda item: str(item))
-        ]
+            if progress_checkpoint(index, len(rejected_paths)):
+                self._log(
+                    f"dedupe: rejection comparison progress [{index}/{len(rejected_paths)}]"
+                )
+        if rejected and not self.config.dry_run:
+            self._log(f"dedupe: moving {len(rejected)} rejected clips")
         moved_rejected = self._move_rejected(rejected)
         result = DedupeResult(
             total=len(clips),
@@ -281,8 +321,17 @@ class DedupeRunner:
             duplicate_relationships=duplicate_relationships,
             dry_run=self.config.dry_run,
         )
+        self._log(f"dedupe: writing manifest to {result.manifest_path}")
         self._write_manifest(result, features, motion_bins)
         return result
+
+    def _log(self, message: str) -> None:
+        if not self.config.quiet:
+            print(message, flush=True)
+
+    def _report_selection_progress(self, completed: int, total: int) -> None:
+        if progress_checkpoint(completed, total):
+            self._log(f"dedupe: selection progress [{completed}/{total}]")
 
     def _build_rejection(
         self,
@@ -353,6 +402,7 @@ class DedupeRunner:
                 "model_batch_size": self.config.model_batch_size,
                 "device": self.config.device,
                 "seed": self.config.seed,
+                "frame_count_balance_weight": FRAME_COUNT_BALANCE_WEIGHT,
                 "force_recompute": self.config.force_recompute,
                 "dry_run": self.config.dry_run,
                 "clip_model": self.config.clip_model,
@@ -386,6 +436,7 @@ class ClipFeatureExtractor:
         self._np: Any | None = None
         self._cv2: Any | None = None
         self._torch: Any | None = None
+        self._motion_estimator: Any | None = None
         self._pil_image: Any | None = None
         self._clip_model: Any | None = None
         self._clip_preprocess: Any | None = None
@@ -401,7 +452,8 @@ class ClipFeatureExtractor:
     def extract_many(self, clips: list[Path]) -> list[ClipFeatures]:
         results: dict[Path, ClipFeatures] = {}
         sampled_clips: list[SampledClip] = []
-        for clip in clips:
+        self._log(f"dedupe: checking the feature cache for {format_count(len(clips), 'clip')}")
+        for index, clip in enumerate(clips, start=1):
             resolved = clip.resolve()
             cache_path = self._cache_path(clip)
             if not self.config.force_recompute and cache_path.exists():
@@ -409,17 +461,30 @@ class ClipFeatureExtractor:
                     json.loads(cache_path.read_text(encoding="utf-8"))
                 ).with_path(resolved)
                 continue
+            if index == 1 or progress_checkpoint(index, len(clips)):
+                self._log(f"dedupe: sampling frames [{index}/{len(clips)}] {clip.name}")
             sampled_clips.append(self._sample_clip(clip))
 
+        self._log(
+            f"dedupe: feature cache has {format_count(len(results), 'hit')}; "
+            f"computing {format_count(len(sampled_clips), 'clip')}"
+        )
         if sampled_clips:
+            self._log("dedupe: computing semantic embeddings")
             semantic_by_path = self._semantic_embeddings(sampled_clips)
+            self._log("dedupe: computing anime tags")
             tags_by_path = self._anime_tags_many(sampled_clips)
-            for sampled in sampled_clips:
+            self._log("dedupe: computing motion and style features")
+            for index, sampled in enumerate(sampled_clips, start=1):
                 results[sampled.path] = self._build_features(
                     sampled,
                     semantic_by_path[sampled.path],
                     *tags_by_path[sampled.path],
                 )
+                if progress_checkpoint(index, len(sampled_clips)):
+                    self._log(
+                        f"dedupe: motion/style progress [{index}/{len(sampled_clips)}]"
+                    )
 
         return [results[clip.resolve()] for clip in clips]
 
@@ -436,6 +501,7 @@ class ClipFeatureExtractor:
         quality_score = quality_from_summary(metadata.width, metadata.height, style_summary)
         summary = {
             "duration_seconds": metadata.duration_seconds,
+            "frame_count": sampled.total_frames,
             "width": metadata.width,
             "height": metadata.height,
             "fps": metadata.fps,
@@ -487,7 +553,12 @@ class ClipFeatureExtractor:
                         height=height,
                         total_frames=total_frames,
                     )
-                    return SampledClip(path=clip.resolve(), frames=frames, metadata=metadata)
+                    return SampledClip(
+                        path=clip.resolve(),
+                        frames=frames,
+                        metadata=metadata,
+                        total_frames=total_frames,
+                    )
 
             frames = []
             capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
@@ -510,7 +581,12 @@ class ClipFeatureExtractor:
                 height=height,
                 total_frames=total_frames or len(frames),
             )
-            return SampledClip(path=clip.resolve(), frames=frames, metadata=metadata)
+            return SampledClip(
+                path=clip.resolve(),
+                frames=frames,
+                metadata=metadata,
+                total_frames=total_frames or len(frames),
+            )
         finally:
             capture.release()
 
@@ -551,8 +627,11 @@ class ClipFeatureExtractor:
         counts: dict[Path, int] = {}
         pending_tensors = []
         pending_owners: list[Path] = []
+        total_frames = sum(len(sampled.frames) for sampled in sampled_clips)
+        processed_frames = 0
 
         def flush() -> None:
+            nonlocal processed_frames
             if not pending_tensors:
                 return
             batch = torch.stack(pending_tensors).to(self.resolved_device)
@@ -563,6 +642,16 @@ class ClipFeatureExtractor:
             for owner, vector in zip(pending_owners, embeddings_np):
                 sums[owner] = vector if owner not in sums else sums[owner] + vector
                 counts[owner] = counts.get(owner, 0) + 1
+            previous_frames = processed_frames
+            processed_frames += len(pending_owners)
+            if progress_checkpoint(
+                processed_frames,
+                total_frames,
+                previous=previous_frames,
+            ):
+                self._log(
+                    f"dedupe: semantic progress [{processed_frames}/{total_frames} frames]"
+                )
             pending_tensors.clear()
             pending_owners.clear()
 
@@ -594,8 +683,11 @@ class ClipFeatureExtractor:
         counts: dict[Path, int] = {}
         pending_frames = []
         pending_owners: list[Path] = []
+        total_frames = sum(min(4, len(sampled.frames)) for sampled in sampled_clips)
+        processed_frames = 0
 
         def flush() -> None:
+            nonlocal processed_frames
             if not pending_frames:
                 return
             batch = np.stack(pending_frames)
@@ -607,6 +699,14 @@ class ClipFeatureExtractor:
             for owner, vector in zip(pending_owners, probabilities):
                 sums[owner] = vector if owner not in sums else sums[owner] + vector
                 counts[owner] = counts.get(owner, 0) + 1
+            previous_frames = processed_frames
+            processed_frames += len(pending_owners)
+            if progress_checkpoint(
+                processed_frames,
+                total_frames,
+                previous=previous_frames,
+            ):
+                self._log(f"dedupe: tag progress [{processed_frames}/{total_frames} frames]")
             pending_frames.clear()
             pending_owners.clear()
 
@@ -633,7 +733,15 @@ class ClipFeatureExtractor:
         return tags_by_path
 
     def _motion_features(self, frames: list[Any]) -> tuple[list[float], dict[str, float]]:
-        return motion_features_from_frames(frames, self._require_numpy(), self._require_cv2())
+        try:
+            return motion_features_from_frames(
+                frames,
+                self._require_numpy(),
+                self._require_cv2(),
+                self._require_motion_estimator(),
+            )
+        except MotionFilterDependencyError as exc:
+            raise DedupeDependencyError(str(exc)) from exc
 
     def _style_features(self, frames: list[Any]) -> tuple[list[float], dict[str, float]]:
         np = self._require_numpy()
@@ -690,6 +798,10 @@ class ClipFeatureExtractor:
 
     def _load_clip(self) -> tuple[Any, Any]:
         if self._clip_model is None:
+            self._log(
+                f"dedupe: loading OpenCLIP {self.config.clip_model} "
+                "(the first run may download weights)"
+            )
             try:
                 import open_clip
             except ModuleNotFoundError as exc:
@@ -705,10 +817,12 @@ class ClipFeatureExtractor:
             model.eval()
             self._clip_model = model
             self._clip_preprocess = preprocess
+            self._log("dedupe: OpenCLIP model ready")
         return self._clip_model, self._clip_preprocess
 
     def _load_wd_tagger(self) -> tuple[Any, str, int, list[str]]:
         if self._wd_session is None:
+            self._log("dedupe: loading WD anime tagger (the first run may download weights)")
             try:
                 import onnxruntime as ort
                 from huggingface_hub import hf_hub_download
@@ -733,6 +847,7 @@ class ClipFeatureExtractor:
             self._wd_input_name = input_meta.name
             self._wd_input_size = input_size
             self._wd_tag_names = load_wd_tag_names(tags_path)
+            self._log("dedupe: WD anime tagger ready")
         return self._wd_session, self._wd_input_name, self._wd_input_size, self._wd_tag_names
 
     def _cache_path(self, clip: Path) -> Path:
@@ -741,7 +856,9 @@ class ClipFeatureExtractor:
             "path": str(clip.resolve()),
             "mtime_ns": stat.st_mtime_ns,
             "size": stat.st_size,
+            "feature_version": DEDUPE_FEATURE_VERSION,
             "sample_frames": self.config.sample_frames,
+            "motion_metric": MOTION_METRIC_VERSION,
             "clip_model": self.config.clip_model,
             "clip_pretrained": self.config.clip_pretrained,
             "wd_repo": self.config.wd_repo,
@@ -797,6 +914,20 @@ class ClipFeatureExtractor:
             self._torch = torch
         return self._torch
 
+    def _require_motion_estimator(self) -> Any:
+        if self._motion_estimator is None:
+            self._log(
+                f"dedupe: loading RAFT motion model on {self.resolved_device} "
+                "(the first run may download weights)"
+            )
+            self._motion_estimator = TorchvisionRaftMotionEstimator(
+                self._require_numpy(),
+                self._require_cv2(),
+                device=self.resolved_device,
+            )
+            self._log("dedupe: RAFT motion model ready")
+        return self._motion_estimator
+
     def _require_pillow(self) -> Any:
         if self._pil_image is None:
             try:
@@ -808,10 +939,34 @@ class ClipFeatureExtractor:
             self._pil_image = Image
         return self._pil_image
 
+    def _log(self, message: str) -> None:
+        if not self.config.quiet:
+            print(message, flush=True)
+
 
 def validate_keep_ratio(value: float) -> None:
     if value <= 0 or value > 1:
         raise ValueError("keep_ratio must be greater than 0 and at most 1")
+
+
+def progress_checkpoint(
+    completed: int,
+    total: int,
+    *,
+    previous: int | None = None,
+    checkpoints: int = 20,
+) -> bool:
+    if completed <= 0 or total <= 0:
+        return False
+    if completed >= total:
+        return True
+    previous = max(0, completed - 1) if previous is None else max(0, previous)
+    return (completed * checkpoints // total) > (previous * checkpoints // total)
+
+
+def format_count(count: int, noun: str) -> str:
+    suffix = "" if count == 1 else "s"
+    return f"{count} {noun}{suffix}"
 
 
 def target_keep_count(total: int, keep_ratio: float) -> int:
@@ -870,7 +1025,45 @@ def assign_motion_bins(features: list[ClipFeatures], *, bin_count: int = 5) -> d
     return bins
 
 
-def motion_bin_quotas(bin_counts: dict[int, int], target: int) -> dict[int, int]:
+def assign_frame_count_bins(features: list[ClipFeatures]) -> dict[Path, int]:
+    bins: dict[Path, int] = {}
+    for feature in features:
+        frame_count = feature_frame_count(feature)
+        if frame_count > 0:
+            bins[feature.path.resolve()] = frame_count
+    return bins
+
+
+def feature_frame_count(feature: ClipFeatures) -> int:
+    for key in ("frame_count", "total_frames"):
+        value = feature.summary.get(key)
+        if value is None:
+            continue
+        try:
+            frame_count = int(round(float(value)))
+        except (TypeError, ValueError):
+            continue
+        if frame_count > 0:
+            return frame_count
+
+    try:
+        duration = float(feature.summary.get("duration_seconds") or 0.0)
+        fps = float(feature.summary.get("fps") or 0.0)
+    except (TypeError, ValueError):
+        return 0
+    if duration <= 0 or fps <= 0:
+        return 0
+    return max(0, int(round(duration * fps)))
+
+
+def count_bins(values: list[int]) -> dict[int, int]:
+    counts: dict[int, int] = {}
+    for value in values:
+        counts[value] = counts.get(value, 0) + 1
+    return counts
+
+
+def smoothed_bin_quotas(bin_counts: dict[int, int], target: int) -> dict[int, int]:
     if target <= 0:
         return {bin_index: 0 for bin_index in bin_counts}
     available = sum(bin_counts.values())
@@ -903,17 +1096,23 @@ def motion_bin_quotas(bin_counts: dict[int, int], target: int) -> dict[int, int]
     return {bin_index: quotas.get(bin_index, 0) for bin_index in bin_counts}
 
 
+def motion_bin_quotas(bin_counts: dict[int, int], target: int) -> dict[int, int]:
+    return smoothed_bin_quotas(bin_counts, target)
+
+
 def select_diverse_clips(
     features: list[ClipFeatures],
     target: int,
     *,
     seed: int | None = None,
+    progress: Callable[[int, int], None] | None = None,
 ) -> list[Path]:
     if target <= 0 or not features:
         return []
     target = min(target, len(features))
     rng = random.Random(seed)
     motion_bins = assign_motion_bins(features)
+    frame_count_bins = assign_frame_count_bins(features)
     counts: dict[int, int] = {}
     by_bin: dict[int, list[ClipFeatures]] = {}
     for feature in features:
@@ -921,6 +1120,10 @@ def select_diverse_clips(
         counts[bin_index] = counts.get(bin_index, 0) + 1
         by_bin.setdefault(bin_index, []).append(feature)
     quotas = motion_bin_quotas(counts, target)
+    frame_count_quotas = smoothed_bin_quotas(
+        count_bins(list(frame_count_bins.values())),
+        min(target, len(frame_count_bins)),
+    )
     selected: list[ClipFeatures] = []
     selected_paths: set[Path] = set()
     remaining_by_bin = {
@@ -932,6 +1135,7 @@ def select_diverse_clips(
     }
 
     while len(selected) < target and any(quotas.get(bin_index, 0) > 0 for bin_index in quotas):
+        selected_frame_count_bins = selected_bin_counts(selected, frame_count_bins)
         best_feature: ClipFeatures | None = None
         best_score = -1.0
         best_bin = -1
@@ -945,8 +1149,23 @@ def select_diverse_clips(
             ]
             if not pool:
                 continue
-            candidate = max(pool, key=lambda feature: diversity_score(feature, selected))
-            score = diversity_score(candidate, selected)
+            candidate = max(
+                pool,
+                key=lambda feature: selection_score(
+                    feature,
+                    selected,
+                    frame_count_bins,
+                    frame_count_quotas,
+                    selected_frame_count_bins,
+                ),
+            )
+            score = selection_score(
+                candidate,
+                selected,
+                frame_count_bins,
+                frame_count_quotas,
+                selected_frame_count_bins,
+            )
             if score > best_score or (
                 math.isclose(score, best_score)
                 and (candidate.quality_score, str(candidate.path)) > (
@@ -962,17 +1181,78 @@ def select_diverse_clips(
         selected.append(best_feature)
         selected_paths.add(best_feature.path.resolve())
         quotas[best_bin] -= 1
+        if progress is not None:
+            progress(len(selected), target)
 
     if len(selected) < target:
         leftovers = [
             feature for feature in features if feature.path.resolve() not in selected_paths
         ]
-        leftovers.sort(key=lambda feature: diversity_score(feature, selected), reverse=True)
-        for feature in leftovers[: target - len(selected)]:
+        while len(selected) < target and leftovers:
+            selected_frame_count_bins = selected_bin_counts(selected, frame_count_bins)
+            feature = max(
+                leftovers,
+                key=lambda candidate: selection_score(
+                    candidate,
+                    selected,
+                    frame_count_bins,
+                    frame_count_quotas,
+                    selected_frame_count_bins,
+                ),
+            )
             selected.append(feature)
             selected_paths.add(feature.path.resolve())
+            if progress is not None:
+                progress(len(selected), target)
+            leftovers = [
+                leftover for leftover in leftovers if leftover.path.resolve() not in selected_paths
+            ]
 
     return [feature.path.resolve() for feature in selected]
+
+
+def selected_bin_counts(selected: list[ClipFeatures], bins: dict[Path, int]) -> dict[int, int]:
+    counts: dict[int, int] = {}
+    for feature in selected:
+        bin_index = bins.get(feature.path.resolve())
+        if bin_index is None:
+            continue
+        counts[bin_index] = counts.get(bin_index, 0) + 1
+    return counts
+
+
+def selection_score(
+    candidate: ClipFeatures,
+    selected: list[ClipFeatures],
+    frame_count_bins: dict[Path, int],
+    frame_count_quotas: dict[int, int],
+    selected_frame_count_bins: dict[int, int],
+) -> float:
+    return diversity_score(candidate, selected) + frame_count_balance_bonus(
+        candidate,
+        frame_count_bins,
+        frame_count_quotas,
+        selected_frame_count_bins,
+    )
+
+
+def frame_count_balance_bonus(
+    candidate: ClipFeatures,
+    frame_count_bins: dict[Path, int],
+    frame_count_quotas: dict[int, int],
+    selected_frame_count_bins: dict[int, int],
+) -> float:
+    frame_count_bin = frame_count_bins.get(candidate.path.resolve())
+    if frame_count_bin is None:
+        return 0.0
+    quota = frame_count_quotas.get(frame_count_bin, 0)
+    if quota <= 0:
+        return 0.0
+    current = selected_frame_count_bins.get(frame_count_bin, 0)
+    if current < quota:
+        return FRAME_COUNT_BALANCE_WEIGHT * ((quota - current) / quota)
+    overage = (current - quota + 1) / quota
+    return -FRAME_COUNT_BALANCE_WEIGHT * min(1.0, overage)
 
 
 def diversity_score(candidate: ClipFeatures, selected: list[ClipFeatures]) -> float:
@@ -1161,11 +1441,6 @@ def quality_from_summary(width: int, height: int, style_summary: dict[str, float
     sharpness_score = min(float(style_summary.get("sharpness", 0.0)) / 1000.0, 1.0)
     edge_score = min(float(style_summary.get("edge_density", 0.0)) * 4.0, 1.0)
     return (0.65 * area_score) + (0.25 * sharpness_score) + (0.10 * edge_score)
-
-
-def prepare_gray_frame(frame: Any, cv2: Any) -> Any:
-    small = resize_max_edge(frame, 160, cv2)
-    return cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
 
 
 def resize_max_edge(frame: Any, max_edge: int, cv2: Any) -> Any:

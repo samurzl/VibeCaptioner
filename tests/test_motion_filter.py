@@ -2,18 +2,22 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 from pathlib import Path
 
 import pytest
 
 from vibecaptioner import cli
 from vibecaptioner.motion_filter import (
+    MOTION_METRIC_VERSION,
     MotionPreviewConfig,
     MotionPreviewRunner,
     MotionPruneConfig,
     MotionPruneRunner,
     MotionScore,
+    RaftMotionScoreExtractor,
     classify_motion_strength,
+    motion_features_from_frames,
 )
 
 
@@ -40,10 +44,88 @@ class StaticMotionExtractor:
         ]
 
 
+class TinyArray:
+    def __init__(self, values: object) -> None:
+        self.values = flatten_values(values)
+
+    @property
+    def size(self) -> int:
+        return len(self.values)
+
+    def reshape(self, *_shape: object) -> "TinyArray":
+        return self
+
+    def __gt__(self, threshold: float) -> list[bool]:
+        return [value > threshold for value in self.values]
+
+    def __lt__(self, threshold: float) -> list[bool]:
+        return [value < threshold for value in self.values]
+
+
+class TinyNumpy:
+    float32 = float
+
+    @staticmethod
+    def asarray(values: object, dtype: object | None = None) -> TinyArray:
+        return TinyArray(values)
+
+    @staticmethod
+    def concatenate(arrays: list[TinyArray]) -> TinyArray:
+        return TinyArray([value for array in arrays for value in array.values])
+
+    @staticmethod
+    def mean(values: object) -> float:
+        flattened = flatten_values(values)
+        return sum(float(value) for value in flattened) / len(flattened)
+
+    @staticmethod
+    def std(values: object) -> float:
+        flattened = [float(value) for value in flatten_values(values)]
+        mean = sum(flattened) / len(flattened)
+        return math.sqrt(sum((value - mean) ** 2 for value in flattened) / len(flattened))
+
+    @staticmethod
+    def percentile(values: object, q: float) -> float:
+        flattened = sorted(float(value) for value in flatten_values(values))
+        position = (len(flattened) - 1) * (q / 100.0)
+        lower = math.floor(position)
+        upper = math.ceil(position)
+        if lower == upper:
+            return flattened[lower]
+        fraction = position - lower
+        return flattened[lower] * (1.0 - fraction) + flattened[upper] * fraction
+
+
+class FakeRaftEstimator:
+    def __init__(self, np_module: object) -> None:
+        self.np = np_module
+        self.calls = 0
+
+    def estimate_pair_magnitude(self, previous: object, current: object) -> object:
+        self.calls += 1
+        return self.np.asarray([[1.0, 2.0], [3.0, 4.0]], dtype=self.np.float32)
+
+
+class OpenCVFlowSentinel:
+    def calcOpticalFlowFarneback(self, *args: object, **kwargs: object) -> object:
+        raise AssertionError("OpenCV optical flow should not be used for motion features")
+
+
 def write_clip(path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("fake video", encoding="utf-8")
     return path
+
+
+def flatten_values(values: object) -> list[object]:
+    if isinstance(values, TinyArray):
+        return values.values
+    if isinstance(values, list):
+        flattened = []
+        for value in values:
+            flattened.extend(flatten_values(value))
+        return flattened
+    return [values]
 
 
 def test_motion_classification_keeps_exact_thresholds() -> None:
@@ -68,6 +150,34 @@ def test_motion_classification_keeps_exact_thresholds() -> None:
 def test_motion_filter_config_requires_a_threshold(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="at least one"):
         MotionPreviewConfig(clips_dir=tmp_path)
+
+
+def test_motion_features_use_raft_estimator_instead_of_opencv_flow() -> None:
+    np = TinyNumpy()
+    estimator = FakeRaftEstimator(np)
+    frames = [object(), object(), object()]
+
+    vector, summary = motion_features_from_frames(
+        frames,
+        np,
+        OpenCVFlowSentinel(),
+        estimator,
+    )
+
+    assert MOTION_METRIC_VERSION.startswith("raft-large")
+    assert estimator.calls == 2
+    assert len(vector) == 6
+    assert summary["motion_strength"] == pytest.approx(4.0)
+    assert summary["motion_active_ratio"] == pytest.approx(0.75)
+    assert summary["still_ratio"] == pytest.approx(0.0)
+
+
+def test_motion_filter_defaults_to_raft_extractor(tmp_path: Path) -> None:
+    runner = MotionPreviewRunner(
+        MotionPreviewConfig(clips_dir=tmp_path, low_threshold=0.3)
+    )
+
+    assert isinstance(runner.extractor, RaftMotionScoreExtractor)
 
 
 def test_preview_copies_examples_without_touching_sources(tmp_path: Path) -> None:

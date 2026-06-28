@@ -24,6 +24,7 @@ collector = [
   "opencv-python>=4.9",
   "scenedetect>=0.7",
   "torch==2.7.1",
+  "torchvision==0.22.1",
   "transnetv2-pytorch>=1.0.5",
 ]
 dedupe = [
@@ -34,6 +35,7 @@ dedupe = [
   "opencv-python>=4.9",
   "pillow>=10.0",
   "torch==2.7.1",
+  "torchvision==0.22.1",
 ]
 vllm = [
   "vllm>=0.10,<0.11",

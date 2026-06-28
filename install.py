@@ -15,6 +15,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent
 MIN_PYTHON = (3, 11)
 TORCH_VERSION = "2.7.1"
+TORCHVISION_VERSION = "0.22.1"
 TORCH_INDEXES = {
     "cpu": "https://download.pytorch.org/whl/cpu",
     "cu118": "https://download.pytorch.org/whl/cu118",
@@ -260,6 +261,7 @@ def install_torch(target: str, context: InstallContext) -> None:
             str(python),
             "--reinstall",
             f"torch=={TORCH_VERSION}",
+            f"torchvision=={TORCHVISION_VERSION}",
             "--index-url",
             index_url,
         ]
@@ -272,10 +274,11 @@ def install_torch(target: str, context: InstallContext) -> None:
             "--upgrade",
             "--force-reinstall",
             f"torch=={TORCH_VERSION}",
+            f"torchvision=={TORCHVISION_VERSION}",
             "--index-url",
             index_url,
         ]
-    print(f"Installing Torch target {target} from {index_url}")
+    print(f"Installing Torch/TorchVision target {target} from {index_url}")
     run_command(command, context, env=uv_environment(context) if context.use_uv else None)
 
 
@@ -301,8 +304,9 @@ def run_readiness_checks(args: argparse.Namespace, context: InstallContext) -> N
         run_python_check(
             python,
             (
-                "import scenedetect, cv2, transnetv2_pytorch, torch; "
-                "print('collector dependencies OK; torch=' + torch.__version__)"
+                "import scenedetect, cv2, transnetv2_pytorch, torch, torchvision; "
+                "print('collector dependencies OK; torch=' + torch.__version__ "
+                "+ '; torchvision=' + torchvision.__version__)"
             ),
             context,
         )

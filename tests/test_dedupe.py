@@ -32,7 +32,11 @@ def feature(
     style: tuple[float, ...] = (1.0, 0.0),
     motion_strength: float = 1.0,
     quality_score: float = 1.0,
+    frame_count: int | None = None,
 ) -> ClipFeatures:
+    summary = {"quality_score": quality_score, "motion_strength": motion_strength}
+    if frame_count is not None:
+        summary["frame_count"] = frame_count
     return ClipFeatures(
         path=path.resolve(),
         semantic=semantic,
@@ -41,7 +45,7 @@ def feature(
         style=style,
         motion_strength=motion_strength,
         quality_score=quality_score,
-        summary={"quality_score": quality_score, "motion_strength": motion_strength},
+        summary=summary,
     )
 
 
@@ -126,6 +130,35 @@ def test_select_diverse_clips_balances_motion_bins(tmp_path: Path) -> None:
     assert {bins[path] for path in selected} == {0, 1, 2, 3, 4}
 
 
+def test_select_diverse_clips_weakly_balances_frame_counts(tmp_path: Path) -> None:
+    features = []
+    for motion_bin in range(5):
+        features.extend(
+            [
+                feature(
+                    tmp_path / f"bin_{motion_bin}_short.mp4",
+                    motion_strength=float(motion_bin * 2),
+                    quality_score=1.0,
+                    frame_count=9,
+                ),
+                feature(
+                    tmp_path / f"bin_{motion_bin}_long.mp4",
+                    motion_strength=float((motion_bin * 2) + 1),
+                    quality_score=0.5,
+                    frame_count=81,
+                ),
+            ]
+        )
+    features_by_path = {item.path.resolve(): item for item in features}
+
+    selected = select_diverse_clips(features, 5, seed=123)
+    selected_frame_counts = [features_by_path[path].summary["frame_count"] for path in selected]
+
+    assert len(selected) == 5
+    assert selected_frame_counts.count(9) == 3
+    assert selected_frame_counts.count(81) == 2
+
+
 def test_metadata_overlap_chooses_quality_representative(tmp_path: Path) -> None:
     clip_a = (tmp_path / "a.mp4").resolve()
     clip_b = (tmp_path / "b.mp4").resolve()
@@ -180,6 +213,37 @@ def test_runner_uses_batch_feature_extraction(
 
     assert extractor.extract_many_calls == 1
     assert extractor.extract_calls == 0
+
+
+def test_runner_reports_progress_and_quiet_suppresses_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(dedupe, "require_ffmpeg", lambda: None)
+    clip = tmp_path / "clip.mp4"
+    clip.write_text("fake", encoding="utf-8")
+    extractor = StaticExtractor({clip.name: feature(clip)})
+
+    DedupeRunner(
+        DedupeConfig(clips_dir=tmp_path, dry_run=True),
+        extractor=extractor,
+    ).run()
+
+    output = capsys.readouterr().out
+    assert "dedupe: starting dry run" in output
+    assert "dedupe: found 1 clip" in output
+    assert "dry run: files will not be moved" in output
+    assert "dedupe: extracting clip features" in output
+    assert "dedupe: selection progress [1/1]" in output
+    assert "dedupe: writing manifest" in output
+
+    DedupeRunner(
+        DedupeConfig(clips_dir=tmp_path, dry_run=True, quiet=True),
+        extractor=extractor,
+    ).run()
+
+    assert capsys.readouterr().out == ""
 
 
 def test_runner_dry_run_keeps_files_and_writes_manifest(

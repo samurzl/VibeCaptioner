@@ -4395,6 +4395,7 @@ collector = [
     { name = "opencv-python" },
     { name = "scenedetect" },
     { name = "torch" },
+    { name = "torchvision" },
     { name = "transnetv2-pytorch" },
 ]
 dedupe = [
@@ -4405,6 +4406,7 @@ dedupe = [
     { name = "opencv-python" },
     { name = "pillow" },
     { name = "torch" },
+    { name = "torchvision" },
 ]
 dev = [
     { name = "pytest" },
@@ -4430,6 +4432,8 @@ requires-dist = [
     { name = "scenedetect", marker = "extra == 'collector'", specifier = ">=0.7" },
     { name = "torch", marker = "extra == 'collector'", specifier = "==2.7.1" },
     { name = "torch", marker = "extra == 'dedupe'", specifier = "==2.7.1" },
+    { name = "torchvision", marker = "extra == 'collector'", specifier = "==0.22.1" },
+    { name = "torchvision", marker = "extra == 'dedupe'", specifier = "==0.22.1" },
     { name = "transnetv2-pytorch", marker = "extra == 'collector'", specifier = ">=1.0.5" },
     { name = "vllm", marker = "extra == 'vllm'", specifier = ">=0.10,<0.11" },
 ]

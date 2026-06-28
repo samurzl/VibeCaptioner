@@ -14,8 +14,8 @@ python install.py
 ```
 
 The installer creates/syncs a local `.venv`, installs the default full feature set, selects
-a suitable PyTorch wheel where possible, checks `ffmpeg`/`ffprobe`, and prints actionable
-feedback if the environment is missing something.
+suitable PyTorch/TorchVision wheels where possible, checks `ffmpeg`/`ffprobe`, and prints
+actionable feedback if the environment is missing something.
 
 Useful installer variants:
 
@@ -126,6 +126,131 @@ uv run pytest
 Live model tests are intentionally not part of the default suite. Use the mocked tests for
 local development, then run a small manual caption batch against your chosen server.
 
+## End-To-End Sakugabooru Dataset Guide
+
+This is the shortest path from a fresh checkout to a captioned, filtered
+Sakugabooru-derived dataset. It assumes you want to collect clips, remove near duplicates,
+prune clips with too little or too much motion, and write a final LTX-style `dataset.json`.
+Only use source material you are allowed to use for your training or research purpose.
+
+Install the full workflow dependencies:
+
+```bash
+python install.py --profile dev --torch auto
+uv sync --extra collector --extra dedupe --extra dev --extra vllm
+
+# NVIDIA only: make Torch/TorchVision match the installed driver.
+uv run python scripts/install_torch_for_driver.py
+```
+
+If you will caption with Ollama instead of vLLM, omit `--extra vllm` and use the Ollama
+caption command below. Make sure `ffmpeg` and `ffprobe` are on `PATH`; the installer will
+tell you if they are missing. The Torch helper is most useful on NVIDIA machines.
+
+Pick a working directory and collect a small pilot batch first:
+
+```bash
+DATASET=sakugabooru_dataset
+CLIPS="$DATASET/clips"
+CAPTIONS="$DATASET/captions"
+
+uv run vibecaptioner collect-sakuga "animated effects" \
+  --count 50 \
+  --output-dir "$CLIPS" \
+  --ratings s,q \
+  --seed 123
+```
+
+The collector writes clips into `$CLIPS`, caches source downloads under
+`$CLIPS/.downloads/`, and writes `$CLIPS/metadata.jsonl` plus `$CLIPS/rejected.jsonl`.
+Review a pilot before scaling up. For a larger run, raise `--count`, choose the tag query
+you actually want, and keep the same seed when you need a reproducible sample. Use separate
+output directories or `--start-page` shards for independent large batches.
+
+Run deduplication as a dry run, then move rejected near duplicates aside:
+
+```bash
+uv run vibecaptioner dedupe-clips "$CLIPS" \
+  --keep-ratio 0.7 \
+  --dry-run
+
+uv run vibecaptioner dedupe-clips "$CLIPS" \
+  --keep-ratio 0.7
+```
+
+This keeps the strongest and most diverse clips in place, moves rejected clips to
+`$CLIPS/.dedupe_rejected/`, and writes `$CLIPS/dedupe_manifest.json`.
+
+Preview motion thresholds before pruning:
+
+```bash
+uv run vibecaptioner preview-motion-filter "$CLIPS" \
+  --low-threshold 0.35 \
+  --high-threshold 8.0
+```
+
+Open `$CLIPS/.motion_preview/` and check the examples. If the rejects look right, apply the
+same thresholds:
+
+```bash
+uv run vibecaptioner prune-motion-filter "$CLIPS" \
+  --low-threshold 0.35 \
+  --high-threshold 8.0
+```
+
+Pruned clips are moved to `$CLIPS/.motion_rejected/`; the command does not delete source
+clips. After this step, the `.mp4` files still in `$CLIPS` are the filtered clip set to
+caption.
+
+Start a captioning backend in another terminal. For vLLM:
+
+```bash
+uv run vibecaptioner serve-vllm \
+  --model Qwen/Qwen2.5-VL-7B-Instruct \
+  --port 8001
+```
+
+Then caption the filtered clips:
+
+```bash
+uv run vibecaptioner caption "$CLIPS" \
+  --model Qwen/Qwen2.5-VL-7B-Instruct \
+  --backend vllm \
+  --base-url http://127.0.0.1:8001/v1 \
+  --output-dir "$CAPTIONS"
+```
+
+For Ollama, start `ollama serve`, pull or choose a vision model, and run:
+
+```bash
+uv run vibecaptioner warmup --backend ollama --model llava:latest
+uv run vibecaptioner caption "$CLIPS" \
+  --backend ollama \
+  --model llava:latest \
+  --output-dir "$CAPTIONS"
+```
+
+The final training file is `$CAPTIONS/dataset.json`. It contains absolute video paths and
+caption strings:
+
+```bash
+uv run python - "$CAPTIONS/dataset.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+items = json.loads(path.read_text())
+print(f"{len(items)} captioned clips in {path}")
+print(items[0] if items else "dataset is empty")
+PY
+```
+
+Each successful clip also gets a `.scene.json` and `.txt` caption beside the mirrored
+caption output path. Any failed or not-captionable clips are listed in
+`$CAPTIONS/failures.jsonl`. Re-running `vibecaptioner caption` resumes from existing
+`.scene.json` and `.txt` files unless you pass `--overwrite`.
+
 ## Sakugabooru Clip Collection
 
 The optional collector downloads videos for a Sakugabooru tag query, chooses random
@@ -169,9 +294,9 @@ By default the collector uses `--transnetv2-device cuda`. If you need to avoid C
 initialization stalls or warnings on a machine where PyTorch was installed for a newer
 CUDA runtime than the available NVIDIA driver, pass `--transnetv2-device cpu`.
 
-The collector dependency pins Torch to the 2.7.x line so normal installs resolve to
-CUDA 12.6-era wheels instead of drifting to the newest CUDA runtime. If you want to force
-an exact wheel for the current machine, run:
+The collector dependency pins Torch and TorchVision to the 2.7.x/0.22.x line so normal
+installs resolve to CUDA 12.6-era wheels instead of drifting to the newest CUDA runtime.
+If you want to force exact wheels for the current machine, run:
 
 ```bash
 uv run python scripts/install_torch_for_driver.py
@@ -196,7 +321,7 @@ uv run vibecaptioner collect-sakuga "animated effects" \
 ## Anime Clip Deduplication
 
 After collection, you can remove near-duplicate clips while keeping a diverse spread of
-semantic content, anime tags, motion strength, and visual style.
+semantic content, anime tags, motion strength, frame counts, and visual style.
 
 Install the dedupe dependencies:
 
@@ -229,6 +354,10 @@ and writes `dedupe_manifest.json` with kept clips, rejected clips, nearest kept 
 similarity breakdowns, motion bins, and any hard duplicate relationships found from
 `metadata.jsonl`.
 
+Motion strength is estimated with TorchVision RAFT Large optical flow. Cached feature
+vectors include the RAFT metric version, so older OpenCV/Farneback motion caches are not
+reused after upgrading.
+
 For faster first passes on large collections, lower `--sample-frames` to 4. For machines
 with more VRAM or CPU memory, raise `--model-batch-size` from the default `32` so OpenCLIP
 and the anime tagger process more sampled frames per inference call.
@@ -246,6 +375,9 @@ uv run python scripts/preview_motion_filter.py sakuga_clips \
 Preview examples are copied under `.motion_preview/`, while source clips stay untouched.
 The command also writes `motion_scores.csv` and `motion_preview_manifest.json` with every
 clip's score, decision, reason, and copied preview path.
+
+Motion threshold scores use RAFT Large optical flow, so retune thresholds with the preview
+command after upgrading from older OpenCV/Farneback-based versions.
 
 After reviewing the examples, move rejected clips aside with the same thresholds:
 

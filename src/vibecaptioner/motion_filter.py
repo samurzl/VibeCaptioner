@@ -13,7 +13,10 @@ from vibecaptioner.schema import ClipMetadata
 
 
 VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".mkv"}
-MOTION_METRIC_VERSION = "farneback-p90-v1"
+MOTION_METRIC_VERSION = "raft-large-p90-v1"
+RAFT_INPUT_MAX_EDGE = 320
+RAFT_INPUT_MIN_EDGE = 128
+RAFT_INPUT_MULTIPLE = 8
 
 MotionDecision = Literal["keep", "reject"]
 
@@ -28,6 +31,11 @@ class MotionFilterDependencyError(MotionFilterError):
 
 class MotionScoreExtractor(Protocol):
     def extract_many(self, clips: list[Path]) -> list["MotionScore"]:
+        pass
+
+
+class MotionMagnitudeEstimator(Protocol):
+    def estimate_pair_magnitude(self, previous: Any, current: Any) -> Any:
         pass
 
 
@@ -173,11 +181,12 @@ class MotionFilterRunResult:
     moved: int = 0
 
 
-class OpenCVMotionScoreExtractor:
+class RaftMotionScoreExtractor:
     def __init__(self, config: MotionFilterConfig) -> None:
         self.config = config
         self._np: Any | None = None
         self._cv2: Any | None = None
+        self._motion_estimator: MotionMagnitudeEstimator | None = None
 
     def extract_many(self, clips: list[Path]) -> list[MotionScore]:
         scores: dict[Path, MotionScore] = {}
@@ -202,6 +211,7 @@ class OpenCVMotionScoreExtractor:
             frames,
             self._require_numpy(),
             cv2,
+            self._require_motion_estimator(),
         )
         summary = {
             "metric": MOTION_METRIC_VERSION,
@@ -238,7 +248,7 @@ class OpenCVMotionScoreExtractor:
             except ModuleNotFoundError as exc:
                 raise MotionFilterDependencyError(
                     "NumPy is required for motion filtering. Install it with "
-                    "`uv sync --extra dedupe`."
+                    "`uv sync --extra collector` or `uv sync --extra dedupe`."
                 ) from exc
             self._np = np
         return self._np
@@ -250,10 +260,18 @@ class OpenCVMotionScoreExtractor:
             except ModuleNotFoundError as exc:
                 raise MotionFilterDependencyError(
                     "OpenCV is required for motion filtering. Install it with "
-                    "`uv sync --extra dedupe`."
+                    "`uv sync --extra collector` or `uv sync --extra dedupe`."
                 ) from exc
             self._cv2 = cv2
         return self._cv2
+
+    def _require_motion_estimator(self) -> MotionMagnitudeEstimator:
+        if self._motion_estimator is None:
+            self._motion_estimator = TorchvisionRaftMotionEstimator(
+                self._require_numpy(),
+                self._require_cv2(),
+            )
+        return self._motion_estimator
 
 
 class MotionPreviewRunner:
@@ -264,7 +282,7 @@ class MotionPreviewRunner:
         extractor: MotionScoreExtractor | None = None,
     ) -> None:
         self.config = config
-        self.extractor = extractor or OpenCVMotionScoreExtractor(config)
+        self.extractor = extractor or RaftMotionScoreExtractor(config)
 
     def run(self) -> MotionFilterRunResult:
         clips = discover_video_clips(self.config.clips_dir, recursive=self.config.recursive)
@@ -322,7 +340,7 @@ class MotionPruneRunner:
         extractor: MotionScoreExtractor | None = None,
     ) -> None:
         self.config = config
-        self.extractor = extractor or OpenCVMotionScoreExtractor(config)
+        self.extractor = extractor or RaftMotionScoreExtractor(config)
 
     def run(self) -> MotionFilterRunResult:
         clips = discover_video_clips(self.config.clips_dir, recursive=self.config.recursive)
@@ -606,27 +624,21 @@ def motion_features_from_frames(
     frames: list[Any],
     np: Any,
     cv2: Any,
+    estimator: MotionMagnitudeEstimator | None = None,
 ) -> tuple[list[float], dict[str, float]]:
-    grays = [prepare_gray_frame(frame, cv2) for frame in frames]
+    estimator = estimator or TorchvisionRaftMotionEstimator(np, cv2)
     magnitudes = []
     pair_means = []
-    if len(grays) >= 2:
-        for previous, current in zip(grays, grays[1:]):
-            flow = cv2.calcOpticalFlowFarneback(
-                previous,
-                current,
-                None,
-                0.5,
-                3,
-                15,
-                3,
-                5,
-                1.2,
-                0,
+    if len(frames) >= 2:
+        for previous, current in zip(frames, frames[1:]):
+            magnitude = np.asarray(
+                estimator.estimate_pair_magnitude(previous, current),
+                dtype=np.float32,
             )
-            mag, _angle = cv2.cartToPolar(flow[..., 0], flow[..., 1])
-            magnitudes.append(mag.reshape(-1))
-            pair_means.append(float(np.mean(mag)))
+            if magnitude.size == 0:
+                continue
+            magnitudes.append(magnitude.reshape(-1))
+            pair_means.append(float(np.mean(magnitude)))
     if magnitudes:
         values = np.concatenate(magnitudes)
         mean = float(np.mean(values))
@@ -655,6 +667,126 @@ def motion_features_from_frames(
         "motion_active_ratio": round(active_ratio, 6),
         "still_ratio": round(still_ratio, 6),
     }
+
+
+class TorchvisionRaftMotionEstimator:
+    def __init__(
+        self,
+        np: Any,
+        cv2: Any,
+        *,
+        device: str = "auto",
+        max_edge: int = RAFT_INPUT_MAX_EDGE,
+    ) -> None:
+        self.np = np
+        self.cv2 = cv2
+        self.requested_device = device
+        self.max_edge = max_edge
+        self.resolved_device: str | None = None
+        self._torch: Any | None = None
+        self._model: Any | None = None
+        self._transforms: Any | None = None
+
+    def estimate_pair_magnitude(self, previous: Any, current: Any) -> Any:
+        torch = self._require_torch()
+        model, transforms = self._load_model()
+        previous_frame = self._prepare_frame(previous)
+        current_frame = self._prepare_frame(current)
+        if previous_frame.shape[:2] != current_frame.shape[:2]:
+            current_frame = self.cv2.resize(
+                current_frame,
+                (previous_frame.shape[1], previous_frame.shape[0]),
+                interpolation=self.cv2.INTER_AREA,
+            )
+
+        height, width = previous_frame.shape[:2]
+        previous_frame = self._pad_to_multiple(previous_frame)
+        current_frame = self._pad_to_multiple(current_frame)
+        previous_tensor = self._to_tensor(previous_frame, torch)
+        current_tensor = self._to_tensor(current_frame, torch)
+        previous_tensor, current_tensor = transforms(previous_tensor, current_tensor)
+        previous_tensor = previous_tensor.to(self.resolved_device)
+        current_tensor = current_tensor.to(self.resolved_device)
+
+        with torch.inference_mode():
+            flow_predictions = model(previous_tensor, current_tensor)
+        flow = flow_predictions[-1][0, :, :height, :width]
+        return torch.linalg.vector_norm(flow, dim=0).detach().cpu().numpy()
+
+    def _prepare_frame(self, frame: Any) -> Any:
+        array = self.np.asarray(frame)
+        if array.ndim == 2:
+            array = self.np.repeat(array[:, :, None], 3, axis=2)
+        if array.shape[2] > 3:
+            array = array[:, :, :3]
+        if array.dtype != self.np.uint8:
+            array = self.np.clip(array, 0, 255).astype(self.np.uint8)
+        array = resize_max_edge(array, self.max_edge, self.cv2)
+        return self.np.ascontiguousarray(array)
+
+    def _pad_to_multiple(self, frame: Any) -> Any:
+        height, width = frame.shape[:2]
+        padded_height = max(
+            RAFT_INPUT_MIN_EDGE,
+            round_up_to_multiple(height, RAFT_INPUT_MULTIPLE),
+        )
+        padded_width = max(
+            RAFT_INPUT_MIN_EDGE,
+            round_up_to_multiple(width, RAFT_INPUT_MULTIPLE),
+        )
+        if padded_height == height and padded_width == width:
+            return frame
+        return self.np.pad(
+            frame,
+            ((0, padded_height - height), (0, padded_width - width), (0, 0)),
+            mode="edge",
+        )
+
+    def _to_tensor(self, frame: Any, torch: Any) -> Any:
+        return torch.from_numpy(self.np.ascontiguousarray(frame)).permute(2, 0, 1).unsqueeze(0)
+
+    def _load_model(self) -> tuple[Any, Any]:
+        if self._model is None:
+            torch = self._require_torch()
+            try:
+                from torchvision.models.optical_flow import Raft_Large_Weights, raft_large
+            except (ImportError, ModuleNotFoundError) as exc:
+                raise MotionFilterDependencyError(
+                    "TorchVision is required for RAFT motion estimation. Install it with "
+                    "`uv sync --extra collector` or `uv sync --extra dedupe`."
+                ) from exc
+            weights = Raft_Large_Weights.DEFAULT
+            self.resolved_device = resolve_torch_device(torch, self.requested_device)
+            self._model = raft_large(weights=weights, progress=False).to(self.resolved_device)
+            self._model.eval()
+            self._transforms = weights.transforms()
+        return self._model, self._transforms
+
+    def _require_torch(self) -> Any:
+        if self._torch is None:
+            try:
+                import torch
+            except (ImportError, ModuleNotFoundError) as exc:
+                raise MotionFilterDependencyError(
+                    "PyTorch is required for RAFT motion estimation. Install it with "
+                    "`uv sync --extra collector` or `uv sync --extra dedupe`."
+                ) from exc
+            self._torch = torch
+        return self._torch
+
+
+def resolve_torch_device(torch: Any, requested: str) -> str:
+    if requested != "auto":
+        return requested
+    if torch.cuda.is_available():
+        return "cuda"
+    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def round_up_to_multiple(value: int, multiple: int) -> int:
+    return max(multiple, ((value + multiple - 1) // multiple) * multiple)
 
 
 def discover_video_clips(root: Path, *, recursive: bool = False) -> list[Path]:
@@ -724,11 +856,6 @@ def format_threshold(value: float | None) -> str:
     if value is None:
         return "none"
     return f"{value:g}"
-
-
-def prepare_gray_frame(frame: Any, cv2: Any) -> Any:
-    small = resize_max_edge(frame, 160, cv2)
-    return cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
 
 
 def resize_max_edge(frame: Any, max_edge: int, cv2: Any) -> Any:
